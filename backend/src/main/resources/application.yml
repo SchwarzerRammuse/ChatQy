@@ -55,3 +55,12 @@ chatqy:
   retrieval:
     top-k: 10
     similarity-threshold: 0.0
+  rerank:
+    # 默认复用硅基流动的 EMBEDDING_API_KEY，也可以用 RERANK_API_KEY 单独指定
+    base-url: https://api.siliconflow.cn/v1
+    api-key: ${RERANK_API_KEY:${EMBEDDING_API_KEY:}}
+    model: BAAI/bge-reranker-v2-m3
+    candidate-top-k: 30
+    top-n: 5
+    connect-timeout-ms: 5000
+    read-timeout-ms: 30000

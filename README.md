@@ -35,7 +35,8 @@ ChatQy/
 - [x] MySQL 语料入库服务（事务内写入 `corpus_file`、`corpus_message`、`chunk`，切片记录 `message_ids` 映射；已验证可导入真实样本）
 - [x] 向量化与 Qdrant 入库（Spring AI `EmbeddingModel` + `QdrantVectorStore`，分批写入并回填 `chunk.qdrant_point_id`；已验证真实 embedding、Qdrant upsert 与相似度检索）
 - [x] 向量召回服务（Spring AI `SearchRequest` + `FilterExpressionBuilder`，支持 `topK`、相似度阈值、`corpus_id` 过滤、可选 `speakers` 过滤；已验证真实 Qdrant 检索与结果映射）
-- [ ] rerank、引用与流式问答
+- [x] rerank 精排流水线（`ChunkSearchService`：粗召回 30 条 -> `BAAI/bge-reranker-v2-m3` 精排 -> 取 top 5；已验证真实 Qdrant + rerank API）
+- [ ] 引用、上下文组装与 LLM 流式问答
 - [ ] 登录、会话历史与 Vue 3 前端
 
 ### 切片策略
@@ -83,6 +84,15 @@ mysql -u root -p < sql/V1__init_schema.sql
 - 过滤条件用 `FilterExpressionBuilder` 构造：必须限定 `corpus_id`（`metadata` 中存为 `int`，与 Qdrant 数值过滤匹配）；可选 `speakers` 过滤，支持切片内包含指定发言人的切片。
 - 返回 `RetrievedChunk`：`pointId`、`chunkId`、`corpusId`、`chunkIndex`、正文、`tokenCount`、`speakers`、开始/结束时间、`score`（Qdrant 返回的余弦相似度）。上层后续再做 rerank、token 预算、引用和 LLM 生成。
 - 单测覆盖默认参数、显式参数、speaker 过滤表达式、空结果、异常包装和参数校验；真实 Qdrant 冒烟验证了 `corpus_id` 过滤、`speakers` 过滤、高分阈值过滤与分数/元数据映射。
+
+## rerank 与检索流水线
+
+- Spring AI 2.1 没有内置 rerank 抽象，因此用 Spring `RestClient` 调用硅基流动 `POST {base-url}/rerank`，默认模型 `BAAI/bge-reranker-v2-m3`；`RERANK_API_KEY` 未配置时复用 `EMBEDDING_API_KEY`。
+- `SiliconFlowRerankClient` 只把候选切片正文、问题和 `top_n` 发给 rerank API，解析 `results[].index` 与 `relevance_score`，按分数降序返回 `RerankItem`，并校验下标越界、重复 index 和异常 HTTP 状态。
+- `ChunkSearchService` 串起两阶段检索：`ChunkRetrievalService` 先用向量粗召回 `candidate-top-k`（默认 30）条，再把候选交给 `RerankClient` 精排，最后取 `top-n`（默认 5）条，返回 `RerankedChunk`（保留向量分数 `chunk.score()`、原向量排名 `vectorRank`、rerank 分数与 `rerankRank`，方便评测和引用）。
+- 向量召回少而好的候选是 rerank 的前提：全库 rerank 成本过高，rerank 只对少量粗召回候选逐条计算问题与切片的相关性。rerank 失败时当前直接抛 `RerankException`，由上层决定报错还是降级。
+- 配置在 `application.yml` 的 `chatqy.rerank` 下：`candidate-top-k: 30`、`top-n: 5`、`connect-timeout-ms: 5000`、`read-timeout-ms: 30000`。
+- 单测覆盖真实 HTTP 客户端请求/响应、排序、截断、空候选跳过、异常传播与参数校验；真实冒烟验证了 Qdrant 粗召回 + rerank API 的完整流水线。
 
 ## 后端启动
 
