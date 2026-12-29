@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS corpus_message (
   sender VARCHAR(128) NULL,
   content_raw MEDIUMTEXT NOT NULL,
   content_text MEDIUMTEXT NOT NULL,
-  msg_type VARCHAR(16) NOT NULL DEFAULT 'text' COMMENT 'text / media / system / incomplete',
+  msg_type VARCHAR(16) NOT NULL DEFAULT 'text' COMMENT 'text / media / empty / incomplete',
   is_placeholder TINYINT NOT NULL DEFAULT 0,
   quote_sender VARCHAR(128) NULL,
   quote_time TIME NULL,

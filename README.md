@@ -32,7 +32,8 @@ ChatQy/
 - [x] 后端骨架与 7 张核心表（MySQL 5.7）
 - [x] Markdown 群聊解析器（微信 / QQ，含引用块、系统事件、占位符、不完整记录）
 - [x] 群聊切片器（会话切分、token 预算、相邻切片 overlap、长消息窗口切分）
-- [ ] 语料入库服务（解析 → 消息 / 切片入库 → Qdrant 向量化）
+- [x] MySQL 语料入库服务（事务内写入 `corpus_file`、`corpus_message`、`chunk`，切片记录 `message_ids` 映射；已验证可导入真实样本）
+- [ ] 向量化与 Qdrant 入库（`chunk` 写入向量、`qdrant_point_id` 回填）
 - [ ] 检索、rerank、引用与流式问答
 - [ ] 登录、会话历史与 Vue 3 前端
 
