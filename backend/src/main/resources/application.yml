@@ -19,3 +19,12 @@ spring:
 logging:
   level:
     com.chatqy: INFO
+
+chatqy:
+  chunking:
+    session-gap-minutes: 30
+    target-tokens: 300
+    max-tokens: 450
+    overlap-messages: 2
+    overlap-tokens: 60
+    quote-max-tokens: 60

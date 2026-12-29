@@ -27,6 +27,26 @@ ChatQy/
 4. 检索、rerank、带引用回答；
 5. 保存会话与聊天历史。
 
+## 当前进度
+
+- [x] 后端骨架与 7 张核心表（MySQL 5.7）
+- [x] Markdown 群聊解析器（微信 / QQ，含引用块、系统事件、占位符、不完整记录）
+- [x] 群聊切片器（会话切分、token 预算、相邻切片 overlap、长消息窗口切分）
+- [ ] 语料入库服务（解析 → 消息 / 切片入库 → Qdrant 向量化）
+- [ ] 检索、rerank、引用与流式问答
+- [ ] 登录、会话历史与 Vue 3 前端
+
+### 切片策略
+
+参数配置在 `backend/src/main/resources/application.yml` 的 `chatqy.chunking` 下：
+
+- 相邻消息间隔超过 30 分钟，或跨天，切新会话；
+- 纯占位符、不完整记录、空消息与系统事件不进切片；
+- 会话内目标 300 token、单切片上限 450 token；
+- 换片时最多保留上一切片最后 2 条消息、总预算 60 token 作为 overlap；
+- 单条消息超过 450 token 时按 token 窗口切分并保留重叠；
+- token 计数使用 jtokkit CL100K_BASE，作为切片预算；引用原文默认截断到 60 token。
+
 ## 本地配置
 
 复制 `.env.example` 为 `.env`，填写：
