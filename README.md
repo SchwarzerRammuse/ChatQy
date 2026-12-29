@@ -33,8 +33,8 @@ ChatQy/
 - [x] Markdown 群聊解析器（微信 / QQ，含引用块、系统事件、占位符、不完整记录）
 - [x] 群聊切片器（会话切分、token 预算、相邻切片 overlap、长消息窗口切分）
 - [x] MySQL 语料入库服务（事务内写入 `corpus_file`、`corpus_message`、`chunk`，切片记录 `message_ids` 映射；已验证可导入真实样本）
-- [ ] 向量化与 Qdrant 入库（`chunk` 写入向量、`qdrant_point_id` 回填）
-- [ ] 检索、rerank、引用与流式问答
+- [x] 向量化与 Qdrant 入库（Spring AI `EmbeddingModel` + `QdrantVectorStore`，分批写入并回填 `chunk.qdrant_point_id`；已验证真实 embedding、Qdrant upsert 与相似度检索）
+- [ ] 检索策略、rerank、引用与流式问答
 - [ ] 登录、会话历史与 Vue 3 前端
 
 ### 切片策略
@@ -64,7 +64,16 @@ ChatQy/
 mysql -u root -p < sql/V1__init_schema.sql
 ```
 
-或在 MySQL 客户端中执行 `sql/V1__init_schema.sql`。
+已有旧库（`chunk.qdrant_point_id` 还是 `BIGINT`）时，额外执行一次 `sql/V2__qdrant_point_id_uuid.sql`。
+
+## Qdrant 与向量化
+
+- 使用 Spring AI 的 OpenAI 兼容 `EmbeddingModel` 调用硅基流动 `BAAI/bge-m3`（1024 维）；向量库使用 Spring AI 的 `QdrantVectorStore`。
+- Spring AI 通过 Qdrant **gRPC 端口 6334** 连接（HTTP 6333 不用于向量读写），collection 默认 `chatqy_chunks`，Cosine 距离，1024 维；启动后端前需要先启动本地 Qdrant。
+- `QdrantVectorStore` 要求 `Document.id` 是 UUID，因此 `chunk.qdrant_point_id` 存 `CHAR(36)`，由 `chunk.id` 生成确定性 UUID v3：重试时覆盖同一个点，不会产生重复向量。
+- Qdrant payload 字段：`text`（切片正文）、`chunk_id`、`corpus_id`、`chunk_index`、`token_count`、`speakers`、`start_ts`、`end_ts`（Asia/Shanghai epoch 秒）。
+- 注意：Spring AI 的 Qdrant payload 转换会保留 `Integer` 数值，把 `Long` 转成字符串；需要做数值过滤的字段在 metadata 中都使用 `int`。
+- `ChunkVectorIndexService` 按 `chatqy.indexing.batch-size` 分批处理 pending 切片；单批失败会标记 `failed`，可用 `retryFailed(corpusId)` 重置并重试。
 
 ## 后端启动
 

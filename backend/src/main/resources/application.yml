@@ -15,6 +15,28 @@ spring:
   sql:
     init:
       mode: never
+  ai:
+    openai:
+      api-key: ${LLM_API_KEY:}
+      base-url: https://api.deepseek.com
+      chat:
+        options:
+          model: deepseek-chat
+      embedding:
+        api-key: ${EMBEDDING_API_KEY:}
+        base-url: https://api.siliconflow.cn/v1
+        options:
+          model: BAAI/bge-m3
+    vectorstore:
+      qdrant:
+        host: ${QDRANT_HOST:127.0.0.1}
+        # Spring AI 使用 Qdrant 的 gRPC 端口，默认 6334（不是 HTTP 的 6333）
+        port: ${QDRANT_GRPC_PORT:6334}
+        collection-name: ${QDRANT_COLLECTION:chatqy_chunks}
+        use-tls: false
+        initialize-schema: true
+        dimensions: 1024
+        content-field-name: text
 
 logging:
   level:
@@ -28,3 +50,5 @@ chatqy:
     overlap-messages: 2
     overlap-tokens: 60
     quote-max-tokens: 60
+  indexing:
+    batch-size: 32

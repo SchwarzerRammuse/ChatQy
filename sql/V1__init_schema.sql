@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS chunk (
   speakers JSON NOT NULL COMMENT '原始发送人显示名数组',
   message_ids JSON NOT NULL COMMENT '来源 corpus_message.id 数组',
   content_hash CHAR(64) NOT NULL COMMENT '切片内容 SHA-256',
-  qdrant_point_id BIGINT UNSIGNED NULL,
+  qdrant_point_id CHAR(36) NULL COMMENT 'Qdrant point id（UUID，Spring AI QdrantVectorStore 要求 UUID）',
   embedding_status VARCHAR(16) NOT NULL DEFAULT 'pending' COMMENT 'pending / indexed / failed',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
