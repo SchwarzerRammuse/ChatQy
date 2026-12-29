@@ -34,7 +34,8 @@ ChatQy/
 - [x] 群聊切片器（会话切分、token 预算、相邻切片 overlap、长消息窗口切分）
 - [x] MySQL 语料入库服务（事务内写入 `corpus_file`、`corpus_message`、`chunk`，切片记录 `message_ids` 映射；已验证可导入真实样本）
 - [x] 向量化与 Qdrant 入库（Spring AI `EmbeddingModel` + `QdrantVectorStore`，分批写入并回填 `chunk.qdrant_point_id`；已验证真实 embedding、Qdrant upsert 与相似度检索）
-- [ ] 检索策略、rerank、引用与流式问答
+- [x] 向量召回服务（Spring AI `SearchRequest` + `FilterExpressionBuilder`，支持 `topK`、相似度阈值、`corpus_id` 过滤、可选 `speakers` 过滤；已验证真实 Qdrant 检索与结果映射）
+- [ ] rerank、引用与流式问答
 - [ ] 登录、会话历史与 Vue 3 前端
 
 ### 切片策略
@@ -74,6 +75,14 @@ mysql -u root -p < sql/V1__init_schema.sql
 - Qdrant payload 字段：`text`（切片正文）、`chunk_id`、`corpus_id`、`chunk_index`、`token_count`、`speakers`、`start_ts`、`end_ts`（Asia/Shanghai epoch 秒）。
 - 注意：Spring AI 的 Qdrant payload 转换会保留 `Integer` 数值，把 `Long` 转成字符串；需要做数值过滤的字段在 metadata 中都使用 `int`。
 - `ChunkVectorIndexService` 按 `chatqy.indexing.batch-size` 分批处理 pending 切片；单批失败会标记 `failed`，可用 `retryFailed(corpusId)` 重置并重试。
+
+## 向量召回
+
+- `ChunkRetrievalService` 封装 Spring AI `VectorStore.similaritySearch(SearchRequest)`，默认参数在 `chatqy.retrieval`：`top-k: 10`、`similarity-threshold: 0.0`。
+- `SearchRequest.query` 会由 Spring AI 调用 `EmbeddingModel` 向量化；`topK` 和 `similarityThreshold` 会传给 Qdrant，阈值按余弦相似度（越高越相近）生效，因为 `QdrantVectorStore` 把 `similarityThreshold` 直接设置为 Qdrant 的 `scoreThreshold`。
+- 过滤条件用 `FilterExpressionBuilder` 构造：必须限定 `corpus_id`（`metadata` 中存为 `int`，与 Qdrant 数值过滤匹配）；可选 `speakers` 过滤，支持切片内包含指定发言人的切片。
+- 返回 `RetrievedChunk`：`pointId`、`chunkId`、`corpusId`、`chunkIndex`、正文、`tokenCount`、`speakers`、开始/结束时间、`score`（Qdrant 返回的余弦相似度）。上层后续再做 rerank、token 预算、引用和 LLM 生成。
+- 单测覆盖默认参数、显式参数、speaker 过滤表达式、空结果、异常包装和参数校验；真实 Qdrant 冒烟验证了 `corpus_id` 过滤、`speakers` 过滤、高分阈值过滤与分数/元数据映射。
 
 ## 后端启动
 

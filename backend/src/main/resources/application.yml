@@ -52,3 +52,6 @@ chatqy:
     quote-max-tokens: 60
   indexing:
     batch-size: 32
+  retrieval:
+    top-k: 10
+    similarity-threshold: 0.0
