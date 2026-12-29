@@ -64,3 +64,6 @@ chatqy:
     top-n: 5
     connect-timeout-ms: 5000
     read-timeout-ms: 30000
+  context:
+    max-tokens: 2000
+    max-chunks: 5

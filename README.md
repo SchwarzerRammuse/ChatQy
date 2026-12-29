@@ -36,7 +36,8 @@ ChatQy/
 - [x] 向量化与 Qdrant 入库（Spring AI `EmbeddingModel` + `QdrantVectorStore`，分批写入并回填 `chunk.qdrant_point_id`；已验证真实 embedding、Qdrant upsert 与相似度检索）
 - [x] 向量召回服务（Spring AI `SearchRequest` + `FilterExpressionBuilder`，支持 `topK`、相似度阈值、`corpus_id` 过滤、可选 `speakers` 过滤；已验证真实 Qdrant 检索与结果映射）
 - [x] rerank 精排流水线（`ChunkSearchService`：粗召回 30 条 -> `BAAI/bge-reranker-v2-m3` 精排 -> 取 top 5；已验证真实 Qdrant + rerank API）
-- [ ] 引用、上下文组装与 LLM 流式问答
+- [x] 上下文组装与 RAG 回答（`PromptContextBuilder`：去重、引用编号、上下文 token 预算；`ChatGenerationService`：Spring AI `ChatClient` 调 DeepSeek 生成带引用回答并返回 token 用量；已验证真实全链路）
+- [ ] 流式输出、会话/聊天记录落库与接口
 - [ ] 登录、会话历史与 Vue 3 前端
 
 ### 切片策略
@@ -93,6 +94,18 @@ mysql -u root -p < sql/V1__init_schema.sql
 - 向量召回少而好的候选是 rerank 的前提：全库 rerank 成本过高，rerank 只对少量粗召回候选逐条计算问题与切片的相关性。rerank 失败时当前直接抛 `RerankException`，由上层决定报错还是降级。
 - 配置在 `application.yml` 的 `chatqy.rerank` 下：`candidate-top-k: 30`、`top-n: 5`、`connect-timeout-ms: 5000`、`read-timeout-ms: 30000`。
 - 单测覆盖真实 HTTP 客户端请求/响应、排序、截断、空候选跳过、异常传播与参数校验；真实冒烟验证了 Qdrant 粗召回 + rerank API 的完整流水线。
+
+## 上下文组装与回答生成
+
+- `PromptContextBuilder` 按 rerank 排名组装上下文：
+  - 同一 `chunkId` 或相同正文只保留一次；正文为空跳过；
+  - 最多 `chatqy.context.max-chunks`（默认 5）片，并受 `chatqy.context.max-tokens`（默认 2000）token 预算限制，放不下的切片跳过；
+  - 只有最终进入上下文的切片才获得引用编号 `[1]`、`[2]`...，同时生成 `Citation` 列表（切片正文、发言人、起止时间、vector/rerank 分数），供前端引用展开。
+- `ChatGenerationService` 串起核心 RAG 链路：`ChunkSearchService`（向量粗召回 + rerank）-> `PromptContextBuilder` -> Spring AI `ChatClient`（DeepSeek `deepseek-chat`）。
+- 系统 prompt 约束只依据参考资料回答、不要编造、按 `[编号]` 标注引用、资料不足时明确说明无法确定；上下文为空时直接返回兜底文案，不调用大模型。
+- 返回 `ChatAnswer`：回答文本、`citations`、`TokenUsage`（prompt/completion/total）、模型名、耗时、`answered` 标记。没有命中上下文时 `answered=false`、token 用量为 0。
+- 配置在 `application.yml` 的 `chatqy.context` 下：`max-tokens: 2000`、`max-chunks: 5`。
+- 真实冒烟验证：本地 Qdrant + bge-m3 + bge-reranker-v2-m3 + DeepSeek 全链路返回了带 `[1]` 引用的回答，并拿到真实 token 用量；无命中语料返回兜底回答且未调用大模型。
 
 ## 后端启动
 

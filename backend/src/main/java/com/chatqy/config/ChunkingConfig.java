@@ -7,6 +7,7 @@ import org.springframework.context.annotation.Configuration;
 import com.chatqy.importer.chunk.ChatChunker;
 import com.chatqy.importer.chunk.ChunkingOptions;
 import com.chatqy.importer.chunk.JtokkitTokenCounter;
+import com.chatqy.importer.chunk.TokenCounter;
 
 /**
  * 切片组件配置。参数放在 application.yml 的 chatqy.chunking 下，
@@ -33,7 +34,12 @@ public class ChunkingConfig {
     }
 
     @Bean
-    public ChatChunker chatChunker(ChunkingOptions chunkingOptions) {
-        return new ChatChunker(new JtokkitTokenCounter(), chunkingOptions);
+    public TokenCounter tokenCounter() {
+        return new JtokkitTokenCounter();
+    }
+
+    @Bean
+    public ChatChunker chatChunker(ChunkingOptions chunkingOptions, TokenCounter tokenCounter) {
+        return new ChatChunker(tokenCounter, chunkingOptions);
     }
 }
