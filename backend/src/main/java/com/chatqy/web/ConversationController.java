@@ -1,0 +1,191 @@
+package com.chatqy.web;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+import com.chatqy.conversation.ChatExchange;
+import com.chatqy.conversation.ConversationChatService;
+import com.chatqy.conversation.ConversationRecord;
+import com.chatqy.conversation.ConversationStreamEvent;
+import com.chatqy.web.dto.ApiErrorResponse;
+import com.chatqy.web.dto.ChatMessageResponse;
+import com.chatqy.web.dto.ConversationResponse;
+import com.chatqy.web.dto.CreateConversationRequest;
+import com.chatqy.web.dto.SendMessageRequest;
+
+import jakarta.validation.Valid;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
+import tools.jackson.databind.json.JsonMapper;
+
+/** chat 端会话与问答接口，含 SSE 流式输出。 */
+@RestController
+@RequestMapping("/api/conversations")
+public class ConversationController {
+
+    private static final Logger log = LoggerFactory.getLogger(ConversationController.class);
+
+    private final ConversationChatService chatService;
+    private final JsonMapper jsonMapper;
+    private final long sseTimeoutMs;
+
+    @Autowired
+    public ConversationController(
+            ConversationChatService chatService,
+            JsonMapper jsonMapper,
+            @Value("${chatqy.web.sse-timeout-ms:180000}") long sseTimeoutMs) {
+        this.chatService = chatService;
+        this.jsonMapper = jsonMapper;
+        this.sseTimeoutMs = sseTimeoutMs;
+    }
+
+    public ConversationController(ConversationChatService chatService, JsonMapper jsonMapper) {
+        this(chatService, jsonMapper, 180_000L);
+    }
+
+    @PostMapping
+    @ResponseStatus(HttpStatus.CREATED)
+    public ConversationResponse create(@Valid @RequestBody CreateConversationRequest request) {
+        long conversationId = chatService.createConversation(
+                request.userId(), request.corpusId(), request.personaSender(), request.title());
+        return ConversationResponse.from(chatService.getConversation(conversationId));
+    }
+
+    @GetMapping
+    public List<ConversationResponse> list(@RequestParam long userId) {
+        if (userId <= 0) {
+            throw new IllegalArgumentException("userId 必须大于 0");
+        }
+        return chatService.listConversations(userId).stream()
+                .map(ConversationResponse::from)
+                .toList();
+    }
+
+    @GetMapping("/{conversationId}")
+    public ConversationResponse get(@PathVariable long conversationId) {
+        ConversationRecord conversation = chatService.getConversation(conversationId);
+        return ConversationResponse.from(conversation);
+    }
+
+    @GetMapping("/{conversationId}/messages")
+    public List<ChatMessageResponse> messages(@PathVariable long conversationId) {
+        return chatService.listMessages(conversationId).stream()
+                .map(ChatMessageResponse::from)
+                .toList();
+    }
+
+    /** 非流式问答，便于调试或前端不支持 SSE 时使用。 */
+    @PostMapping("/{conversationId}/messages")
+    public ChatExchange answer(
+            @PathVariable long conversationId,
+            @Valid @RequestBody SendMessageRequest request) {
+        return chatService.ask(conversationId, request.question());
+    }
+
+    /** SSE 流式问答：delta 事件推送文本增量，done 事件推送落库后的完整结果。 */
+    @PostMapping(
+            value = "/{conversationId}/messages/stream",
+            produces = MediaType.TEXT_EVENT_STREAM_VALUE + ";charset=UTF-8")
+    public SseEmitter stream(
+            @PathVariable long conversationId,
+            @Valid @RequestBody SendMessageRequest request) {
+        Flux<ConversationStreamEvent> events = chatService.stream(conversationId, request.question());
+        SseEmitter emitter = new SseEmitter(sseTimeoutMs);
+        AtomicReference<Disposable> subscriptionRef = new AtomicReference<>();
+
+        emitter.onCompletion(() -> dispose(subscriptionRef));
+        emitter.onError(error -> dispose(subscriptionRef));
+        emitter.onTimeout(() -> {
+            dispose(subscriptionRef);
+            try {
+                sendEvent(emitter, "error", new ApiErrorResponse("SSE_TIMEOUT", "流式响应超时"));
+            } catch (Exception ex) {
+                log.debug("SSE 超时事件发送失败：{}", ex.getMessage());
+            }
+            completeQuietly(emitter);
+        });
+
+        Disposable subscription = events.subscribe(
+                event -> {
+                    try {
+                        if (event instanceof ConversationStreamEvent.Delta delta) {
+                            sendEvent(emitter, "delta", new DeltaPayload(delta.text()));
+                        } else if (event instanceof ConversationStreamEvent.Done done) {
+                            sendEvent(emitter, "done", done.exchange());
+                        }
+                    } catch (Exception ex) {
+                        dispose(subscriptionRef);
+                        log.debug("SSE 发送事件失败，客户端可能已断开：{}", ex.getMessage());
+                    }
+                },
+                error -> {
+                    log.warn("SSE 问答流失败：conversationId={}，error={}", conversationId, error.getMessage());
+                    try {
+                        sendEvent(emitter, "error",
+                                new ApiErrorResponse("STREAM_ERROR", publicMessage(error)));
+                    } catch (Exception ex) {
+                        log.debug("SSE 错误事件发送失败：{}", ex.getMessage());
+                    } finally {
+                        completeQuietly(emitter);
+                    }
+                },
+                () -> completeQuietly(emitter));
+        subscriptionRef.set(subscription);
+        return emitter;
+    }
+
+    private void sendEvent(SseEmitter emitter, String eventName, Object payload) throws IOException {
+        String json;
+        try {
+            json = jsonMapper.writeValueAsString(payload);
+        } catch (RuntimeException ex) {
+            throw new IOException("序列化 SSE 事件失败", ex);
+        }
+        emitter.send(SseEmitter.event().name(eventName).data(
+                json.getBytes(StandardCharsets.UTF_8), MediaType.APPLICATION_OCTET_STREAM));
+    }
+
+    private static void completeQuietly(SseEmitter emitter) {
+        try {
+            emitter.complete();
+        } catch (Exception ignored) {
+            // 客户端已断开时忽略
+        }
+    }
+
+    private static void dispose(AtomicReference<Disposable> subscriptionRef) {
+        Disposable subscription = subscriptionRef.get();
+        if (subscription != null && !subscription.isDisposed()) {
+            subscription.dispose();
+        }
+    }
+
+    private static String publicMessage(Throwable error) {
+        if (error == null) {
+            return "生成回答失败";
+        }
+        String message = error.getMessage();
+        return message == null || message.isBlank() ? "生成回答失败" : message;
+    }
+
+    private record DeltaPayload(String text) {
+    }
+}

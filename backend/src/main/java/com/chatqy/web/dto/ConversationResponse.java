@@ -1,0 +1,27 @@
+package com.chatqy.web.dto;
+
+import java.time.LocalDateTime;
+
+import com.chatqy.conversation.ConversationRecord;
+
+/** 会话列表/详情响应。 */
+public record ConversationResponse(
+        long id,
+        long userId,
+        long corpusId,
+        String personaSender,
+        String title,
+        LocalDateTime createdAt,
+        LocalDateTime updatedAt) {
+
+    public static ConversationResponse from(ConversationRecord record) {
+        return new ConversationResponse(
+                record.id(),
+                record.userId(),
+                record.corpusId(),
+                record.personaSender(),
+                record.title(),
+                record.createdAt(),
+                record.updatedAt());
+    }
+}

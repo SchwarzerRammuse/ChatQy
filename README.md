@@ -127,6 +127,33 @@ mysql -u root -p < sql/V1__init_schema.sql
   - 供测试替换用的 `AnswerGenerator` 接口由 `ChatGenerationService` 实现。
 - 单测覆盖同步/流式生成、引用与 usage、无上下文兜底、流式异常与空回答、usage 本地估算，以及会话创建、标题回填、同步/流式落库、流式失败不写 assistant 消息；真实冒烟（本地 MySQL + Qdrant + bge-m3 + rerank + DeepSeek）验证了流式回答持久化、引用 JSON 读写和 token 用量落库。
 
+## Web API（chat 端核心接口）
+
+当前阶段尚未接入登录/权限校验，接口直接接收 `userId`、`conversationId`；后续登录完成后改为从登录态取当前用户并校验会话归属。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/conversations` | 创建会话，请求体 `{userId, corpusId, personaSender?, title?}`，返回 201 和会话信息 |
+| `GET` | `/api/conversations?userId=...` | 查询某用户的会话列表，按 `updated_at` 倒序 |
+| `GET` | `/api/conversations/{conversationId}` | 查询会话详情 |
+| `GET` | `/api/conversations/{conversationId}/messages` | 查询会话的全部聊天记录（含引用与 token 用量） |
+| `POST` | `/api/conversations/{conversationId}/messages` | 同步问答并落库，请求体 `{question}`，返回 `ChatExchange` |
+| `POST` | `/api/conversations/{conversationId}/messages/stream` | SSE 流式问答并落库，请求体 `{question}`，响应 `text/event-stream;charset=UTF-8` |
+
+SSE 事件格式：
+
+- `event: delta`，`data: {"text":"增量文本"}`；
+- `event: done`，`data: ChatExchange`，包含 `conversationId`、`userMessageId`、`assistantMessageId` 和完整 `ChatAnswer`（含 `citations`、`usage`、模型名、耗时）；
+- `event: error`，`data: {"code":"STREAM_ERROR","message":"..."}`（流式失败）或 `SSE_TIMEOUT`（超时）。
+
+实现细节：
+
+- SSE 数据统一以 UTF-8 字节发送，避免中文乱码；`chatqy.web.sse-timeout-ms` 默认 `180000` ms。
+- 客户端断开、超时或错误时会取消上游 `Flux` 订阅，停止继续消耗大模型流；流式失败不写 assistant 消息，已写入的 user 消息保留。
+- 流结束后写库使用 `Schedulers.boundedElastic()`，避免在 Reactor/NIO 线程上执行 JDBC。
+- `ApiExceptionHandler` 统一返回 `{"code":"...","message":"..."}`：参数校验失败 `400 VALIDATION_ERROR`，参数格式错误 `400 BAD_REQUEST`，会话不存在 `404 CONVERSATION_NOT_FOUND`，检索/rerank/生成等上游失败 `502 UPSTREAM_ERROR`，其他异常 `500 INTERNAL_ERROR`。
+- 单测通过 standalone MockMvc 覆盖了会话创建/列表/详情/消息查询、同步问答、SSE `delta`/`done`/`error` 事件、参数校验和 404 场景，并验证了中文 SSE 编码；真实 HTTP 冒烟（随机端口 + 本地 MySQL/Qdrant + DeepSeek）验证了 SSE 全链路流式输出、消息落库和聊天记录查询。
+
 ## 后端启动
 
 ```powershell

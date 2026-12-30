@@ -69,3 +69,5 @@ chatqy:
   context:
     max-tokens: 2000
     max-chunks: 5
+  web:
+    sse-timeout-ms: 180000

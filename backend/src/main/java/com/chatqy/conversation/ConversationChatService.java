@@ -12,6 +12,7 @@ import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.ChatStreamEvent;
 
 import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * 面向会话的问答服务：负责会话创建、每轮用户消息与助手消息落库，再委托生成服务调用 RAG。
@@ -85,6 +86,8 @@ public class ConversationChatService {
         long userMessageId = persistUserMessage(conversation, trimmedQuestion);
 
         return answerGenerator.stream(conversation.corpusId(), trimmedQuestion)
+                // 流结束时要执行 JDBC 写库，切到 boundedElastic，避免占用 Reactor/NIO 线程
+                .publishOn(Schedulers.boundedElastic())
                 .map(event -> mapStreamEvent(conversationId, userMessageId, event));
     }
 
