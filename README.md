@@ -154,6 +154,29 @@ SSE 事件格式：
 - `ApiExceptionHandler` 统一返回 `{"code":"...","message":"..."}`：参数校验失败 `400 VALIDATION_ERROR`，参数格式错误 `400 BAD_REQUEST`，会话不存在 `404 CONVERSATION_NOT_FOUND`，检索/rerank/生成等上游失败 `502 UPSTREAM_ERROR`，其他异常 `500 INTERNAL_ERROR`。
 - 单测通过 standalone MockMvc 覆盖了会话创建/列表/详情/消息查询、同步问答、SSE `delta`/`done`/`error` 事件、参数校验和 404 场景，并验证了中文 SSE 编码；真实 HTTP 冒烟（随机端口 + 本地 MySQL/Qdrant + DeepSeek）验证了 SSE 全链路流式输出、消息落库和聊天记录查询。
 
+## chat 前端（frontend/）
+
+- 技术栈：Vue 3 + Vite，无额外 UI 组件库；本地开发通过 Vite 代理把 `/api` 转发到 `http://127.0.0.1:8080`，不需要额外配置 CORS。
+- 页面结构：左侧会话栏（本地开发用户 ID、会话列表、新建会话）+ 右侧聊天区（会话标题、虚拟群友标签、消息流、引用展开、输入框）。
+- 已实现交互：
+  - 新建会话弹窗：填写用户 ID、语料 ID、虚拟群友（可选）、标题（可选）；用户 ID 和语料 ID 会记到 `localStorage`，登录功能接入前先手动填写；
+  - 会话列表与切换：按 `userId` 加载会话，切换会话时并行拉取详情和聊天记录；首轮提问后自动刷新标题和列表顺序；
+  - 流式问答：用 `fetch` + `ReadableStream` 解析 POST SSE（`delta` / `done` / `error` 事件），逐段显示回答，完成后展示引用、模型、token 用量和耗时；
+  - 停止生成：通过 `AbortController` 中断请求，并重新拉取服务端已落库的消息；
+  - 引用展开：回答中的 `[1]`、`[2]` 内联标记和下方引用 chip 均可点击，展开原文、发言人、时间范围、向量分、rerank 分和切片 ID；
+  - 异常处理：接口错误、SSE 错误事件、网络断开、空响应都有页内提示；中文 SSE 以 UTF-8 正常显示。
+- 文件说明：`src/App.vue` 管理会话/消息状态与发送流程，`src/api/chat.js` 封装 REST 与 SSE 解析，`src/components/` 为 `Sidebar`、`ChatPanel`、`MessageBubble`、`NewConversationModal` 四个组件，`src/styles.css` 为整体样式。
+- 已验证：`npm run build` 通过；无头 Chrome 对前端做了完整交互冒烟（新建会话 -> 发送问题 -> 流式回答 -> 引用展开 -> 切换用户刷新会话），控制台无错误；Vite `/api` 代理已联调真实后端 `/api/health`。
+- 启动方式：先启动后端（见下），再执行：
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+打开 `http://127.0.0.1:5173`。当前登录/注册尚未接入，会话归属通过左侧“本地开发用户 ID”和新建会话弹窗里的用户 ID 手动指定。
+
 ## 后端启动
 
 ```powershell
