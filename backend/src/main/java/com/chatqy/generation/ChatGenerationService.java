@@ -2,16 +2,22 @@ package com.chatqy.generation;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.Generation;
 import org.springframework.stereotype.Service;
 
+import com.chatqy.importer.chunk.TokenCounter;
 import com.chatqy.retrieval.ChunkSearchService;
 import com.chatqy.retrieval.RerankedChunk;
+
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * 核心 RAG 回答服务：召回 -> rerank -> 组装上下文 -> 调 LLM 生成带引用的回答。
@@ -19,7 +25,7 @@ import com.chatqy.retrieval.RerankedChunk;
  * <p>没有命中可用上下文时直接返回兜底文案，不调用大模型，避免无依据生成。</p>
  */
 @Service
-public class ChatGenerationService {
+public class ChatGenerationService implements AnswerGenerator {
 
     private static final Logger log = LoggerFactory.getLogger(ChatGenerationService.class);
 
@@ -36,40 +42,37 @@ public class ChatGenerationService {
     private final ChunkSearchService searchService;
     private final PromptContextBuilder contextBuilder;
     private final ChatClient chatClient;
+    private final TokenCounter tokenCounter;
 
     public ChatGenerationService(
             ChunkSearchService searchService,
             PromptContextBuilder contextBuilder,
-            ChatClient chatClient) {
+            ChatClient chatClient,
+            TokenCounter tokenCounter) {
         this.searchService = Objects.requireNonNull(searchService, "searchService 不能为空");
         this.contextBuilder = Objects.requireNonNull(contextBuilder, "contextBuilder 不能为空");
         this.chatClient = Objects.requireNonNull(chatClient, "chatClient 不能为空");
+        this.tokenCounter = Objects.requireNonNull(tokenCounter, "tokenCounter 不能为空");
     }
 
+    @Override
     public ChatAnswer answer(long corpusId, String question) {
-        if (corpusId <= 0) {
-            throw new IllegalArgumentException("corpusId 必须大于 0");
-        }
-        if (question == null || question.isBlank()) {
-            throw new IllegalArgumentException("question 不能为空");
-        }
+        validateQuestion(corpusId, question);
         String trimmedQuestion = question.trim();
-        long startNanos = System.nanoTime();
+        PreparedPrompt prepared = prepare(corpusId, trimmedQuestion);
 
-        List<RerankedChunk> chunks = searchService.search(corpusId, trimmedQuestion);
-        BuiltContext context = contextBuilder.build(chunks);
+        BuiltContext context = prepared.context();
         if (context.citations().isEmpty()) {
-            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+            long elapsedMs = elapsedMillis(prepared.startNanos());
             log.info("没有可用上下文，返回兜底回答：corpusId={}，耗时 {} ms", corpusId, elapsedMs);
             return new ChatAnswer(NO_ANSWER_TEXT, List.of(), TokenUsage.ZERO, "none", elapsedMs, false);
         }
 
-        String userPrompt = buildUserPrompt(trimmedQuestion, context.text());
         ChatResponse response;
         try {
             response = chatClient.prompt()
                     .system(SYSTEM_PROMPT)
-                    .user(userPrompt)
+                    .user(prepared.userPrompt())
                     .call()
                     .chatResponse();
         } catch (RuntimeException ex) {
@@ -78,14 +81,103 @@ public class ChatGenerationService {
         }
 
         String answerText = extractAnswer(response);
-        TokenUsage usage = extractUsage(response);
-        String model = response.getMetadata() == null || response.getMetadata().getModel() == null
-                ? "unknown"
-                : response.getMetadata().getModel();
-        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+        TokenUsage usage = resolveUsage(
+                extractUsage(response), SYSTEM_PROMPT, prepared.userPrompt(), answerText);
+        String model = extractModel(response, "unknown");
+        long elapsedMs = elapsedMillis(prepared.startNanos());
         log.info("RAG 回答完成：corpusId={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
                 corpusId, context.citations().size(), usage.promptTokens(), usage.completionTokens(), elapsedMs);
         return new ChatAnswer(answerText, context.citations(), usage, model, elapsedMs, true);
+    }
+
+    @Override
+    public Flux<ChatStreamEvent> stream(long corpusId, String question) {
+        validateQuestion(corpusId, question);
+        String trimmedQuestion = question.trim();
+        PreparedPrompt prepared = prepare(corpusId, trimmedQuestion);
+        BuiltContext context = prepared.context();
+
+        if (context.citations().isEmpty()) {
+            long elapsedMs = elapsedMillis(prepared.startNanos());
+            log.info("没有可用上下文，返回流式兜底回答：corpusId={}，耗时 {} ms", corpusId, elapsedMs);
+            ChatAnswer fallback = new ChatAnswer(
+                    NO_ANSWER_TEXT, List.of(), TokenUsage.ZERO, "none", elapsedMs, false);
+            return Flux.just(
+                    new ChatStreamEvent.Delta(NO_ANSWER_TEXT),
+                    new ChatStreamEvent.Done(fallback));
+        }
+
+        return Flux.defer(() -> {
+            StringBuilder answerBuffer = new StringBuilder();
+            AtomicReference<TokenUsage> usageRef = new AtomicReference<>(TokenUsage.ZERO);
+            AtomicReference<String> modelRef = new AtomicReference<>("unknown");
+
+            Flux<ChatStreamEvent> deltas = chatClient.prompt()
+                    .system(SYSTEM_PROMPT)
+                    .user(prepared.userPrompt())
+                    .stream()
+                    .chatResponse()
+                    .<ChatStreamEvent>handle((response, sink) -> {
+                        if (response == null) {
+                            return;
+                        }
+                        String delta = extractDelta(response);
+                        if (delta != null && !delta.isEmpty()) {
+                            answerBuffer.append(delta);
+                            sink.next(new ChatStreamEvent.Delta(delta));
+                        }
+                        TokenUsage chunkUsage = extractUsage(response);
+                        if (hasUsage(chunkUsage)) {
+                            usageRef.set(chunkUsage);
+                        }
+                        String model = extractModel(response, null);
+                        if (model != null) {
+                            modelRef.set(model);
+                        }
+                    })
+                    .onErrorMap(
+                            ex -> !(ex instanceof ChatGenerationException),
+                            ex -> new ChatGenerationException(
+                                    "流式大模型调用失败，corpusId=" + corpusId
+                                            + "，问题长度=" + trimmedQuestion.length(),
+                                    ex));
+
+            Mono<ChatStreamEvent> done = Mono.defer(() -> {
+                String answerText = answerBuffer.toString().strip();
+                if (answerText.isEmpty()) {
+                    return Mono.error(new ChatGenerationException("大模型返回了空回答"));
+                }
+                long elapsedMs = elapsedMillis(prepared.startNanos());
+                TokenUsage usage = resolveUsage(
+                        usageRef.get(), SYSTEM_PROMPT, prepared.userPrompt(), answerText);
+                ChatAnswer answer = new ChatAnswer(
+                        answerText, context.citations(), usage, modelRef.get(), elapsedMs, true);
+                log.info("RAG 流式回答完成：corpusId={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
+                        corpusId, context.citations().size(), usage.promptTokens(), usage.completionTokens(), elapsedMs);
+                return Mono.just(new ChatStreamEvent.Done(answer));
+            });
+
+            return Flux.concat(deltas, done);
+        });
+    }
+
+    private PreparedPrompt prepare(long corpusId, String question) {
+        long startNanos = System.nanoTime();
+        List<RerankedChunk> chunks = searchService.search(corpusId, question);
+        BuiltContext context = contextBuilder.build(chunks);
+        String userPrompt = context.citations().isEmpty()
+                ? ""
+                : buildUserPrompt(question, context.text());
+        return new PreparedPrompt(context, userPrompt, startNanos);
+    }
+
+    private static void validateQuestion(long corpusId, String question) {
+        if (corpusId <= 0) {
+            throw new IllegalArgumentException("corpusId 必须大于 0");
+        }
+        if (question == null || question.isBlank()) {
+            throw new IllegalArgumentException("question 不能为空");
+        }
     }
 
     private String buildUserPrompt(String question, String contextText) {
@@ -110,6 +202,25 @@ public class ChatGenerationService {
         return response.getResult().getOutput().getText().strip();
     }
 
+    private static String extractDelta(ChatResponse response) {
+        if (response.getResults() == null || response.getResults().isEmpty()) {
+            return null;
+        }
+        Generation generation = response.getResult();
+        if (generation == null || generation.getOutput() == null) {
+            return null;
+        }
+        return generation.getOutput().getText();
+    }
+
+    private static String extractModel(ChatResponse response, String fallback) {
+        if (response == null || response.getMetadata() == null) {
+            return fallback;
+        }
+        String model = response.getMetadata().getModel();
+        return model == null || model.isBlank() ? fallback : model;
+    }
+
     private static TokenUsage extractUsage(ChatResponse response) {
         if (response == null || response.getMetadata() == null) {
             return TokenUsage.ZERO;
@@ -122,5 +233,29 @@ public class ChatGenerationService {
                 usage.getPromptTokens(),
                 usage.getCompletionTokens(),
                 usage.getTotalTokens());
+    }
+
+    private TokenUsage resolveUsage(
+            TokenUsage usage, String systemPrompt, String userPrompt, String answerText) {
+        if (hasUsage(usage)) {
+            return usage;
+        }
+        int promptTokens = tokenCounter.count(systemPrompt) + tokenCounter.count(userPrompt);
+        int completionTokens = tokenCounter.count(answerText);
+        log.warn("大模型响应未返回 token usage，使用本地 tokenizer 估算：prompt={}，completion={}",
+                promptTokens, completionTokens);
+        return new TokenUsage(promptTokens, completionTokens, promptTokens + completionTokens);
+    }
+
+    private static boolean hasUsage(TokenUsage usage) {
+        return usage != null
+                && (usage.promptTokens() > 0 || usage.completionTokens() > 0 || usage.totalTokens() > 0);
+    }
+
+    private static long elapsedMillis(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000;
+    }
+
+    private record PreparedPrompt(BuiltContext context, String userPrompt, long startNanos) {
     }
 }

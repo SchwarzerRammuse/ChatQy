@@ -107,6 +107,26 @@ mysql -u root -p < sql/V1__init_schema.sql
 - 配置在 `application.yml` 的 `chatqy.context` 下：`max-tokens: 2000`、`max-chunks: 5`。
 - 真实冒烟验证：本地 Qdrant + bge-m3 + bge-reranker-v2-m3 + DeepSeek 全链路返回了带 `[1]` 引用的回答，并拿到真实 token 用量；无命中语料返回兜底回答且未调用大模型。
 
+## 流式输出与会话/聊天记录落库
+
+- `ChatGenerationService.stream(corpusId, question)` 返回 `Flux<ChatStreamEvent>`：
+  - 先做向量召回、rerank、上下文组装（与同步回答一致）；
+  - 无可用上下文时直接推送 `Delta(NO_ANSWER_TEXT)` + `Done(answered=false, usage=0)`，不调用大模型；
+  - 有上下文时用 Spring AI `ChatClient.stream().chatResponse()` 接 DeepSeek 流式响应，逐段推送 `Delta`，完整文本、引用、模型名和 token 用量在最后的 `Done` 中返回；
+  - `application.yml` 开启 `spring.ai.openai.chat.stream-options.include-usage: true`；真实冒烟确认 DeepSeek 流式响应会返回 usage（未开启或服务端未返回时，用本地 `TokenCounter` 估算并打 WARN 日志）。
+- `com.chatqy.conversation` 负责会话与聊天记录持久化：
+  - `ConversationRepository` / `JdbcConversationRepository` 用 JdbcTemplate 读写 `conversation`、`chat_message`；
+  - `insertUserMessage` 先写用户问题（token 0、无引用），`insertAssistantMessage` 在回答完成后写入正文、`citations` JSON、prompt/completion/total token、模型名和耗时；
+  - `setTitleIfBlank` 在首轮提问时把问题（截断到 128 字）写成会话标题；`touchConversation` 更新 `updated_at`；
+  - `listMessages` 按 id 顺序读取聊天记录，并把 `citations` JSON 反序列化为 `Citation` 列表。
+- `ConversationChatService`：
+  - `createConversation(userId, corpusId, personaSender, title)` 创建会话；
+  - `ask(conversationId, question)` 同步问答并落库，返回 `ChatExchange(conversationId, userMessageId, assistantMessageId, ChatAnswer)`；
+  - `stream(conversationId, question)` 返回 `Flux<ConversationStreamEvent>`：`Delta` 转发文本增量，`Done(ChatExchange)` 在回答完成后写入 assistant 消息并返回消息 id；
+  - LLM 调用不放在数据库事务里，避免长事务占用连接；如果流式调用失败，不写入 assistant 消息，已落库的 user 消息保留；
+  - 供测试替换用的 `AnswerGenerator` 接口由 `ChatGenerationService` 实现。
+- 单测覆盖同步/流式生成、引用与 usage、无上下文兜底、流式异常与空回答、usage 本地估算，以及会话创建、标题回填、同步/流式落库、流式失败不写 assistant 消息；真实冒烟（本地 MySQL + Qdrant + bge-m3 + rerank + DeepSeek）验证了流式回答持久化、引用 JSON 读写和 token 用量落库。
+
 ## 后端启动
 
 ```powershell

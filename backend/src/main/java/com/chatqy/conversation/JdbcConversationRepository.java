@@ -1,0 +1,226 @@
+package com.chatqy.conversation;
+
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Optional;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import org.springframework.jdbc.support.KeyHolder;
+import org.springframework.stereotype.Repository;
+
+import com.chatqy.generation.Citation;
+import com.chatqy.generation.TokenUsage;
+
+import tools.jackson.databind.json.JsonMapper;
+
+/** MySQL 版会话与聊天记录 Repository。 */
+@Repository
+public class JdbcConversationRepository implements ConversationRepository {
+
+    private static final String INSERT_CONVERSATION_SQL = """
+            INSERT INTO conversation (user_id, corpus_id, persona_sender, title)
+            VALUES (?, ?, ?, ?)
+            """;
+
+    private static final String INSERT_USER_MESSAGE_SQL = """
+            INSERT INTO chat_message (
+                conversation_id, role, content, citations,
+                prompt_tokens, completion_tokens, total_tokens, model, latency_ms
+            ) VALUES (?, 'user', ?, NULL, 0, 0, 0, NULL, NULL)
+            """;
+
+    private static final String INSERT_ASSISTANT_MESSAGE_SQL = """
+            INSERT INTO chat_message (
+                conversation_id, role, content, citations,
+                prompt_tokens, completion_tokens, total_tokens, model, latency_ms
+            ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
+            """;
+
+    private static final String SELECT_CONVERSATION_SQL = """
+            SELECT id, user_id, corpus_id, persona_sender, title, created_at, updated_at
+            FROM conversation WHERE id = ?
+            """;
+
+    private static final String SELECT_CONVERSATIONS_BY_USER_SQL = """
+            SELECT id, user_id, corpus_id, persona_sender, title, created_at, updated_at
+            FROM conversation WHERE user_id = ?
+            ORDER BY updated_at DESC, id DESC
+            """;
+
+    private static final String SELECT_MESSAGES_SQL = """
+            SELECT id, conversation_id, role, content, citations,
+                   prompt_tokens, completion_tokens, total_tokens, model, latency_ms, created_at
+            FROM chat_message WHERE conversation_id = ?
+            ORDER BY id
+            """;
+
+    private final JdbcTemplate jdbcTemplate;
+
+    public JdbcConversationRepository(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    @Override
+    public long createConversation(long userId, long corpusId, String personaSender, String title) {
+        KeyHolder keyHolder = new GeneratedKeyHolder();
+        jdbcTemplate.update(connection -> {
+            PreparedStatement ps = connection.prepareStatement(
+                    INSERT_CONVERSATION_SQL, Statement.RETURN_GENERATED_KEYS);
+            ps.setLong(1, userId);
+            ps.setLong(2, corpusId);
+            setString(ps, 3, personaSender);
+            setString(ps, 4, title);
+            return ps;
+        }, keyHolder);
+        return requireKey(keyHolder, "conversation");
+    }
+
+    @Override
+    public Optional<ConversationRecord> findConversation(long conversationId) {
+        List<ConversationRecord> rows = jdbcTemplate.query(
+                SELECT_CONVERSATION_SQL, (rs, rowNum) -> mapConversation(rs), conversationId);
+        return rows.stream().findFirst();
+    }
+
+    @Override
+    public List<ConversationRecord> listConversationsByUser(long userId) {
+        return jdbcTemplate.query(
+                SELECT_CONVERSATIONS_BY_USER_SQL, (rs, rowNum) -> mapConversation(rs), userId);
+    }
+
+    @Override
+    public void touchConversation(long conversationId) {
+        jdbcTemplate.update(
+                "UPDATE conversation SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                conversationId);
+    }
+
+    @Override
+    public void setTitleIfBlank(long conversationId, String title) {
+        jdbcTemplate.update(
+                "UPDATE conversation SET title = ? WHERE id = ? AND (title IS NULL OR TRIM(title) = '')",
+                title, conversationId);
+    }
+
+    @Override
+    public long insertUserMessage(long conversationId, String content) {
+        KeyHolder keyHolder = new GeneratedKeyHolder();
+        jdbcTemplate.update(connection -> {
+            PreparedStatement ps = connection.prepareStatement(
+                    INSERT_USER_MESSAGE_SQL, Statement.RETURN_GENERATED_KEYS);
+            ps.setLong(1, conversationId);
+            ps.setString(2, content);
+            return ps;
+        }, keyHolder);
+        return requireKey(keyHolder, "chat_message(user)");
+    }
+
+    @Override
+    public long insertAssistantMessage(
+            long conversationId,
+            String content,
+            List<Citation> citations,
+            TokenUsage usage,
+            String model,
+            long latencyMs) {
+        String citationsJson = toJson(citations == null ? List.of() : citations);
+        TokenUsage actualUsage = usage == null ? TokenUsage.ZERO : usage;
+        int latency = (int) Math.min(Math.max(latencyMs, 0), Integer.MAX_VALUE);
+
+        KeyHolder keyHolder = new GeneratedKeyHolder();
+        jdbcTemplate.update(connection -> {
+            PreparedStatement ps = connection.prepareStatement(
+                    INSERT_ASSISTANT_MESSAGE_SQL, Statement.RETURN_GENERATED_KEYS);
+            int i = 1;
+            ps.setLong(i++, conversationId);
+            ps.setString(i++, content);
+            ps.setString(i++, citationsJson);
+            ps.setInt(i++, actualUsage.promptTokens());
+            ps.setInt(i++, actualUsage.completionTokens());
+            ps.setInt(i++, actualUsage.totalTokens());
+            setString(ps, i++, model);
+            ps.setInt(i, latency);
+            return ps;
+        }, keyHolder);
+        return requireKey(keyHolder, "chat_message(assistant)");
+    }
+
+    @Override
+    public List<ChatMessageRecord> listMessages(long conversationId) {
+        return jdbcTemplate.query(
+                SELECT_MESSAGES_SQL,
+                (rs, rowNum) -> mapMessage(rs),
+                conversationId);
+    }
+
+    private static ConversationRecord mapConversation(ResultSet rs) throws SQLException {
+        return new ConversationRecord(
+                rs.getLong("id"),
+                rs.getLong("user_id"),
+                rs.getLong("corpus_id"),
+                rs.getString("persona_sender"),
+                rs.getString("title"),
+                rs.getObject("created_at", LocalDateTime.class),
+                rs.getObject("updated_at", LocalDateTime.class));
+    }
+
+    private static ChatMessageRecord mapMessage(ResultSet rs) throws SQLException {
+        String citationsJson = rs.getString("citations");
+        Integer latency = rs.getObject("latency_ms") == null ? null : rs.getInt("latency_ms");
+        return new ChatMessageRecord(
+                rs.getLong("id"),
+                rs.getLong("conversation_id"),
+                rs.getString("role"),
+                rs.getString("content"),
+                fromJson(citationsJson),
+                new TokenUsage(
+                        rs.getInt("prompt_tokens"),
+                        rs.getInt("completion_tokens"),
+                        rs.getInt("total_tokens")),
+                rs.getString("model"),
+                latency,
+                rs.getObject("created_at", LocalDateTime.class));
+    }
+
+    private static long requireKey(KeyHolder keyHolder, String table) {
+        Number key = keyHolder.getKey();
+        if (key == null) {
+            throw new IllegalStateException("插入 " + table + " 后未取得自增 id");
+        }
+        return key.longValue();
+    }
+
+    private static void setString(PreparedStatement ps, int index, String value) throws SQLException {
+        if (value == null) {
+            ps.setNull(index, Types.VARCHAR);
+        } else {
+            ps.setString(index, value);
+        }
+    }
+
+    private static String toJson(List<Citation> citations) {
+        try {
+            return JsonMapper.shared().writeValueAsString(citations);
+        } catch (Exception ex) {
+            throw new IllegalStateException("序列化引用 JSON 失败", ex);
+        }
+    }
+
+    private static List<Citation> fromJson(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        try {
+            Citation[] values = JsonMapper.shared().readValue(json, Citation[].class);
+            return values == null ? List.of() : List.of(values);
+        } catch (Exception ex) {
+            throw new IllegalStateException("解析 chat_message.citations JSON 失败", ex);
+        }
+    }
+}

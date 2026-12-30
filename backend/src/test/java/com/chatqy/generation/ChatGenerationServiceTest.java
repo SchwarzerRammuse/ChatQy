@@ -31,6 +31,8 @@ import com.chatqy.rerank.RerankClient;
 import com.chatqy.rerank.RerankItem;
 import com.chatqy.rerank.RerankOptions;
 
+import reactor.core.publisher.Flux;
+
 class ChatGenerationServiceTest {
 
     private static final ZoneId CHAT_ZONE = ZoneId.of("Asia/Shanghai");
@@ -126,6 +128,106 @@ class ChatGenerationServiceTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void shouldStreamDeltasThenDoneWithUsageAndCitations() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(singleDocument());
+        ChunkSearchService searchService = searchService(
+                vectorStore, new FakeRerankClient(List.of(new RerankItem(0, 0.9))));
+        FakeChatModel chatModel = new FakeChatModel();
+        chatModel.streamChunks = List.of(
+                streamResponse("周末去", 0, 0, 0),
+                streamResponse("人民公园喝茶 [1]。", 120, 25, 145));
+        ChatGenerationService service = generationService(searchService, chatModel);
+
+        List<ChatStreamEvent> events = service.stream(7L, "周末去哪喝茶？").collectList().block();
+
+        assertThat(events).hasSize(3);
+        assertThat(events.get(0)).isEqualTo(new ChatStreamEvent.Delta("周末去"));
+        assertThat(events.get(1)).isEqualTo(new ChatStreamEvent.Delta("人民公园喝茶 [1]。"));
+        ChatStreamEvent.Done done = (ChatStreamEvent.Done) events.get(2);
+        ChatAnswer answer = done.answer();
+        assertThat(answer.answered()).isTrue();
+        assertThat(answer.answer()).isEqualTo("周末去人民公园喝茶 [1]。");
+        assertThat(answer.model()).isEqualTo("deepseek-chat");
+        assertThat(answer.usage()).isEqualTo(new TokenUsage(120, 25, 145));
+        assertThat(answer.citations()).hasSize(1);
+        assertThat(answer.citations().get(0).chunkId()).isEqualTo(101L);
+
+        assertThat(chatModel.streamCalls).isEqualTo(1);
+        assertThat(chatModel.streamPrompt.getUserMessage().getText())
+                .contains("【参考资料】")
+                .contains("张三：周末大家去人民公园喝茶吧。");
+    }
+
+    @Test
+    void shouldStreamFallbackWithoutCallingChatModelWhenNoContext() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of();
+        ChunkSearchService searchService = searchService(vectorStore, new FakeRerankClient(List.of()));
+        FakeChatModel chatModel = new FakeChatModel();
+        ChatGenerationService service = generationService(searchService, chatModel);
+
+        List<ChatStreamEvent> events = service.stream(7L, "一个查不到的问题").collectList().block();
+
+        assertThat(events).hasSize(2);
+        assertThat(events.get(0)).isEqualTo(new ChatStreamEvent.Delta(ChatGenerationService.NO_ANSWER_TEXT));
+        ChatAnswer answer = ((ChatStreamEvent.Done) events.get(1)).answer();
+        assertThat(answer.answered()).isFalse();
+        assertThat(answer.model()).isEqualTo("none");
+        assertThat(answer.usage()).isEqualTo(TokenUsage.ZERO);
+        assertThat(chatModel.streamCalls).isZero();
+    }
+
+    @Test
+    void shouldEstimateUsageWhenStreamingChunksHaveNoUsage() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(singleDocument());
+        ChunkSearchService searchService = searchService(
+                vectorStore, new FakeRerankClient(List.of(new RerankItem(0, 0.9))));
+        FakeChatModel chatModel = new FakeChatModel();
+        chatModel.streamChunks = List.of(streamResponse("没有 usage 的回答", 0, 0, 0));
+        ChatGenerationService service = generationService(searchService, chatModel);
+
+        List<ChatStreamEvent> events = service.stream(7L, "周末去哪喝茶？").collectList().block();
+
+        ChatAnswer answer = ((ChatStreamEvent.Done) events.get(events.size() - 1)).answer();
+        assertThat(answer.answer()).isEqualTo("没有 usage 的回答");
+        assertThat(answer.usage().promptTokens()).isPositive();
+        assertThat(answer.usage().completionTokens()).isEqualTo("没有 usage 的回答".length());
+        assertThat(answer.usage().totalTokens())
+                .isEqualTo(answer.usage().promptTokens() + answer.usage().completionTokens());
+    }
+
+    @Test
+    void shouldWrapStreamingFailureAndRejectEmptyStream() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(singleDocument());
+        ChunkSearchService searchService = searchService(
+                vectorStore, new FakeRerankClient(List.of(new RerankItem(0, 0.9))));
+
+        FakeChatModel failingModel = new FakeChatModel();
+        failingModel.streamFailure = new IllegalStateException("模拟流式 DeepSeek 失败");
+        ChatGenerationService failingService = generationService(searchService, failingModel);
+        assertThatThrownBy(() -> failingService.stream(7L, "周末去哪喝茶？").collectList().block())
+                .isInstanceOf(ChatGenerationException.class)
+                .hasMessageContaining("流式大模型调用失败")
+                .hasCauseInstanceOf(IllegalStateException.class);
+
+        FakeChatModel emptyModel = new FakeChatModel();
+        emptyModel.streamChunks = List.of(streamResponse("   ", 0, 0, 0));
+        ChatGenerationService emptyService = generationService(searchService, emptyModel);
+        assertThatThrownBy(() -> emptyService.stream(7L, "周末去哪喝茶？").collectList().block())
+                .isInstanceOf(ChatGenerationException.class)
+                .hasMessageContaining("空回答");
+
+        ChatGenerationService service = generationService(searchService, new FakeChatModel());
+        assertThatThrownBy(() -> service.stream(0L, "问题"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.stream(7L, "  "))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static ChunkSearchService searchService(FakeVectorStore vectorStore, RerankClient rerankClient) {
         ChunkRetrievalService retriever = new ChunkRetrievalService(vectorStore, new RetrievalOptions(10, 0.0));
         return new ChunkSearchService(
@@ -133,9 +235,10 @@ class ChatGenerationServiceTest {
     }
 
     private static ChatGenerationService generationService(ChunkSearchService searchService, ChatModel chatModel) {
+        LengthTokenCounter tokenCounter = new LengthTokenCounter();
         PromptContextBuilder contextBuilder = new PromptContextBuilder(
-                new LengthTokenCounter(), new ContextOptions(1000, 5));
-        return new ChatGenerationService(searchService, contextBuilder, ChatClient.create(chatModel));
+                tokenCounter, new ContextOptions(1000, 5));
+        return new ChatGenerationService(searchService, contextBuilder, ChatClient.create(chatModel), tokenCounter);
     }
 
     private static Document singleDocument() {
@@ -161,6 +264,14 @@ class ChatGenerationServiceTest {
     }
 
     private static ChatResponse response(String text, int prompt, int completion, int total) {
+        ChatResponseMetadata metadata = ChatResponseMetadata.builder()
+                .model("deepseek-chat")
+                .usage(new DefaultUsage(prompt, completion, total))
+                .build();
+        return new ChatResponse(List.of(new Generation(new AssistantMessage(text))), metadata);
+    }
+
+    private static ChatResponse streamResponse(String text, int prompt, int completion, int total) {
         ChatResponseMetadata metadata = ChatResponseMetadata.builder()
                 .model("deepseek-chat")
                 .usage(new DefaultUsage(prompt, completion, total))
@@ -209,9 +320,13 @@ class ChatGenerationServiceTest {
     private static class FakeChatModel implements ChatModel {
 
         int calls;
+        int streamCalls;
         Prompt lastPrompt;
+        Prompt streamPrompt;
         ChatResponse response;
         RuntimeException failure;
+        List<ChatResponse> streamChunks = List.of();
+        RuntimeException streamFailure;
 
         @Override
         public ChatResponse call(Prompt prompt) {
@@ -221,6 +336,16 @@ class ChatGenerationServiceTest {
                 throw failure;
             }
             return response;
+        }
+
+        @Override
+        public Flux<ChatResponse> stream(Prompt prompt) {
+            streamCalls++;
+            streamPrompt = prompt;
+            if (streamFailure != null) {
+                return Flux.error(streamFailure);
+            }
+            return Flux.fromIterable(streamChunks);
         }
     }
 

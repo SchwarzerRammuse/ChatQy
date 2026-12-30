@@ -1,0 +1,34 @@
+package com.chatqy.conversation;
+
+import java.util.List;
+import java.util.Optional;
+
+import com.chatqy.generation.Citation;
+import com.chatqy.generation.TokenUsage;
+
+/** 会话与聊天记录持久化接口。 */
+public interface ConversationRepository {
+
+    long createConversation(long userId, long corpusId, String personaSender, String title);
+
+    Optional<ConversationRecord> findConversation(long conversationId);
+
+    List<ConversationRecord> listConversationsByUser(long userId);
+
+    void touchConversation(long conversationId);
+
+    /** 只在标题为空时写入，用于把首条问题作为会话标题。 */
+    void setTitleIfBlank(long conversationId, String title);
+
+    long insertUserMessage(long conversationId, String content);
+
+    long insertAssistantMessage(
+            long conversationId,
+            String content,
+            List<Citation> citations,
+            TokenUsage usage,
+            String model,
+            long latencyMs);
+
+    List<ChatMessageRecord> listMessages(long conversationId);
+}
