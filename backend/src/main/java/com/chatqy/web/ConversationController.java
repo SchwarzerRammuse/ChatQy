@@ -11,16 +11,19 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import com.chatqy.auth.CurrentUser;
 import com.chatqy.conversation.ChatExchange;
 import com.chatqy.conversation.ConversationChatService;
 import com.chatqy.conversation.ConversationRecord;
@@ -29,6 +32,7 @@ import com.chatqy.web.dto.ApiErrorResponse;
 import com.chatqy.web.dto.ChatMessageResponse;
 import com.chatqy.web.dto.ConversationResponse;
 import com.chatqy.web.dto.CreateConversationRequest;
+import com.chatqy.web.dto.RenameConversationRequest;
 import com.chatqy.web.dto.SendMessageRequest;
 
 import jakarta.validation.Valid;
@@ -36,7 +40,7 @@ import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import tools.jackson.databind.json.JsonMapper;
 
-/** chat 端会话与问答接口，含 SSE 流式输出。 */
+/** chat 端会话与问答接口，所有操作都限定在当前登录用户自己的会话内。 */
 @RestController
 @RequestMapping("/api/conversations")
 public class ConversationController {
@@ -63,31 +67,53 @@ public class ConversationController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public ConversationResponse create(@Valid @RequestBody CreateConversationRequest request) {
+    public ConversationResponse create(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
+            @Valid @RequestBody CreateConversationRequest request) {
         long conversationId = chatService.createConversation(
-                request.userId(), request.corpusId(), request.personaSender(), request.title());
+                currentUser.id(), request.corpusId(), request.personaSender(), request.title());
         return ConversationResponse.from(chatService.getConversation(conversationId));
     }
 
     @GetMapping
-    public List<ConversationResponse> list(@RequestParam long userId) {
-        if (userId <= 0) {
-            throw new IllegalArgumentException("userId 必须大于 0");
-        }
-        return chatService.listConversations(userId).stream()
+    public List<ConversationResponse> list(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser) {
+        return chatService.listConversations(currentUser.id()).stream()
                 .map(ConversationResponse::from)
                 .toList();
     }
 
     @GetMapping("/{conversationId}")
-    public ConversationResponse get(@PathVariable long conversationId) {
-        ConversationRecord conversation = chatService.getConversation(conversationId);
+    public ConversationResponse get(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
+            @PathVariable long conversationId) {
+        ConversationRecord conversation =
+                chatService.getOwnedConversation(conversationId, currentUser.id());
         return ConversationResponse.from(conversation);
     }
 
+    @PatchMapping("/{conversationId}")
+    public ConversationResponse rename(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
+            @PathVariable long conversationId,
+            @Valid @RequestBody RenameConversationRequest request) {
+        return ConversationResponse.from(
+                chatService.renameConversation(conversationId, currentUser.id(), request.title()));
+    }
+
+    @DeleteMapping("/{conversationId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
+            @PathVariable long conversationId) {
+        chatService.deleteConversation(conversationId, currentUser.id());
+    }
+
     @GetMapping("/{conversationId}/messages")
-    public List<ChatMessageResponse> messages(@PathVariable long conversationId) {
-        return chatService.listMessages(conversationId).stream()
+    public List<ChatMessageResponse> messages(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
+            @PathVariable long conversationId) {
+        return chatService.listMessagesForUser(conversationId, currentUser.id()).stream()
                 .map(ChatMessageResponse::from)
                 .toList();
     }
@@ -95,9 +121,10 @@ public class ConversationController {
     /** 非流式问答，便于调试或前端不支持 SSE 时使用。 */
     @PostMapping("/{conversationId}/messages")
     public ChatExchange answer(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
             @PathVariable long conversationId,
             @Valid @RequestBody SendMessageRequest request) {
-        return chatService.ask(conversationId, request.question());
+        return chatService.askForUser(conversationId, currentUser.id(), request.question());
     }
 
     /** SSE 流式问答：delta 事件推送文本增量，done 事件推送落库后的完整结果。 */
@@ -105,9 +132,11 @@ public class ConversationController {
             value = "/{conversationId}/messages/stream",
             produces = MediaType.TEXT_EVENT_STREAM_VALUE + ";charset=UTF-8")
     public SseEmitter stream(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
             @PathVariable long conversationId,
             @Valid @RequestBody SendMessageRequest request) {
-        Flux<ConversationStreamEvent> events = chatService.stream(conversationId, request.question());
+        Flux<ConversationStreamEvent> events =
+                chatService.streamForUser(conversationId, currentUser.id(), request.question());
         SseEmitter emitter = new SseEmitter(sseTimeoutMs);
         AtomicReference<Disposable> subscriptionRef = new AtomicReference<>();
 

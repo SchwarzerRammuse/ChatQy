@@ -5,17 +5,20 @@ import java.util.Objects;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import com.chatqy.generation.AnswerGenerator;
 import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.ChatStreamEvent;
+import com.chatqy.runtime.EffectiveParams;
+import com.chatqy.runtime.RuntimeParamProvider;
 
 import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Schedulers;
 
 /**
- * 面向会话的问答服务：负责会话创建、每轮用户消息与助手消息落库，再委托生成服务调用 RAG。
+ * 面向会话的问答服务：负责会话创建、归属校验、token 配额检查、每轮消息落库，再委托生成服务调用 RAG。
  *
  * <p>外部 LLM 调用和流式输出不包在数据库事务里，避免长事务占连接；
  * 用户消息先落库，助手回答完成后再写入回答、引用和 token 用量，并刷新会话更新时间。</p>
@@ -30,10 +33,21 @@ public class ConversationChatService {
 
     private final ConversationRepository repository;
     private final AnswerGenerator answerGenerator;
+    private final RuntimeParamProvider runtimeParams;
 
-    public ConversationChatService(ConversationRepository repository, AnswerGenerator answerGenerator) {
+    @Autowired
+    public ConversationChatService(
+            ConversationRepository repository,
+            AnswerGenerator answerGenerator,
+            RuntimeParamProvider runtimeParams) {
         this.repository = Objects.requireNonNull(repository, "repository 不能为空");
         this.answerGenerator = Objects.requireNonNull(answerGenerator, "answerGenerator 不能为空");
+        this.runtimeParams = Objects.requireNonNull(runtimeParams, "runtimeParams 不能为空");
+    }
+
+    /** 兼容旧测试/调用方：不读取 runtime_config，使用默认参数。 */
+    public ConversationChatService(ConversationRepository repository, AnswerGenerator answerGenerator) {
+        this(repository, answerGenerator, conversationId -> EffectiveParams.defaults());
     }
 
     public long createConversation(long userId, long corpusId, String personaSender, String title) {
@@ -54,6 +68,18 @@ public class ConversationChatService {
         return loadConversation(conversationId);
     }
 
+    /** 普通用户只能访问自己的会话；不存在或不属于当前用户都按 404 处理，避免泄露他人会话是否存在。 */
+    public ConversationRecord getOwnedConversation(long conversationId, long userId) {
+        if (userId <= 0) {
+            throw new IllegalArgumentException("userId 必须大于 0");
+        }
+        ConversationRecord conversation = loadConversation(conversationId);
+        if (conversation.userId() != userId) {
+            throw new ConversationNotFoundException("会话不存在: " + conversationId);
+        }
+        return conversation;
+    }
+
     public List<ConversationRecord> listConversations(long userId) {
         if (userId <= 0) {
             throw new IllegalArgumentException("userId 必须大于 0");
@@ -66,29 +92,98 @@ public class ConversationChatService {
         return repository.listMessages(conversationId);
     }
 
-    /** 同步一轮问答并落库。 */
+    public List<ChatMessageRecord> listMessagesForUser(long conversationId, long userId) {
+        getOwnedConversation(conversationId, userId);
+        return repository.listMessages(conversationId);
+    }
+
+    public ConversationRecord renameConversation(long conversationId, long userId, String title) {
+        getOwnedConversation(conversationId, userId);
+        String normalizedTitle = validateTitle(title);
+        repository.updateTitle(conversationId, normalizedTitle);
+        return loadConversation(conversationId);
+    }
+
+    public void deleteConversation(long conversationId, long userId) {
+        getOwnedConversation(conversationId, userId);
+        repository.deleteConversation(conversationId);
+    }
+
+    /** 同步一轮问答并落库（不做归属校验，供内部/测试使用）。 */
     public ChatExchange ask(long conversationId, String question) {
         String trimmedQuestion = validateQuestion(question);
         ConversationRecord conversation = loadConversation(conversationId);
-        long userMessageId = persistUserMessage(conversation, trimmedQuestion);
+        return askInternal(conversation, trimmedQuestion);
+    }
 
-        ChatAnswer answer = answerGenerator.answer(conversation.corpusId(), trimmedQuestion);
-        long assistantMessageId = persistAssistantMessage(conversationId, answer);
-        log.info("会话 {} 问答落库：userMessageId={}，assistantMessageId={}",
-                conversationId, userMessageId, assistantMessageId);
-        return new ChatExchange(conversationId, userMessageId, assistantMessageId, answer);
+    public ChatExchange askForUser(long conversationId, long userId, String question) {
+        String trimmedQuestion = validateQuestion(question);
+        ConversationRecord conversation = getOwnedConversation(conversationId, userId);
+        return askInternal(conversation, trimmedQuestion);
     }
 
     /** 流式一轮问答：用户消息先落库，流结束后再把最终回答和用量落库。 */
     public Flux<ConversationStreamEvent> stream(long conversationId, String question) {
         String trimmedQuestion = validateQuestion(question);
         ConversationRecord conversation = loadConversation(conversationId);
+        return streamInternal(conversation, trimmedQuestion);
+    }
+
+    public Flux<ConversationStreamEvent> streamForUser(long conversationId, long userId, String question) {
+        String trimmedQuestion = validateQuestion(question);
+        ConversationRecord conversation = getOwnedConversation(conversationId, userId);
+        return streamInternal(conversation, trimmedQuestion);
+    }
+
+    private ChatExchange askInternal(ConversationRecord conversation, String rawQuestion) {
+        String trimmedQuestion = validateQuestion(rawQuestion);
+        EffectiveParams params = runtimeParams.resolve(conversation.id());
+        checkQuota(conversation, params);
         long userMessageId = persistUserMessage(conversation, trimmedQuestion);
 
-        return answerGenerator.stream(conversation.corpusId(), trimmedQuestion)
+        ChatAnswer answer = answerGenerator.answer(
+                conversation.corpusId(),
+                conversation.personaSender(),
+                trimmedQuestion,
+                params.toGenerationParams());
+        long assistantMessageId = persistAssistantMessage(conversation.id(), answer);
+        log.info("会话 {} 问答落库：userMessageId={}，assistantMessageId={}",
+                conversation.id(), userMessageId, assistantMessageId);
+        return new ChatExchange(conversation.id(), userMessageId, assistantMessageId, answer);
+    }
+
+    private Flux<ConversationStreamEvent> streamInternal(ConversationRecord conversation, String rawQuestion) {
+        String trimmedQuestion = validateQuestion(rawQuestion);
+        EffectiveParams params = runtimeParams.resolve(conversation.id());
+        checkQuota(conversation, params);
+        long userMessageId = persistUserMessage(conversation, trimmedQuestion);
+
+        return answerGenerator
+                .stream(
+                        conversation.corpusId(),
+                        conversation.personaSender(),
+                        trimmedQuestion,
+                        params.toGenerationParams())
                 // 流结束时要执行 JDBC 写库，切到 boundedElastic，避免占用 Reactor/NIO 线程
                 .publishOn(Schedulers.boundedElastic())
-                .map(event -> mapStreamEvent(conversationId, userMessageId, event));
+                .map(event -> mapStreamEvent(conversation.id(), userMessageId, event));
+    }
+
+    private void checkQuota(ConversationRecord conversation, EffectiveParams params) {
+        if (params.userMaxTokens() > 0) {
+            long used = repository.sumTokensByUser(conversation.userId());
+            if (used >= params.userMaxTokens()) {
+                throw new TokenQuotaExceededException(
+                        "当前用户累计 token 用量已达上限（" + used + "/" + params.userMaxTokens() + "）");
+            }
+        }
+        if (params.conversationMaxTokens() > 0) {
+            long used = repository.sumTokensByConversation(conversation.id());
+            if (used >= params.conversationMaxTokens()) {
+                throw new TokenQuotaExceededException(
+                        "当前会话累计 token 用量已达上限（" + used + "/" + params.conversationMaxTokens() + "）");
+            }
+        }
     }
 
     private ConversationStreamEvent mapStreamEvent(
@@ -138,6 +233,13 @@ public class ConversationChatService {
             throw new IllegalArgumentException("question 不能为空");
         }
         return question.trim();
+    }
+
+    private static String validateTitle(String title) {
+        if (title == null || title.isBlank()) {
+            throw new IllegalArgumentException("会话标题不能为空");
+        }
+        return truncate(title, MAX_TITLE_LENGTH);
     }
 
     private static String truncate(String value, int maxLength) {

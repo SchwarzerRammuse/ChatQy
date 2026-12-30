@@ -2,7 +2,9 @@ package com.chatqy.web;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -22,10 +24,14 @@ import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import com.chatqy.auth.CurrentUser;
 import com.chatqy.conversation.ChatMessageRecord;
 import com.chatqy.conversation.ConversationChatService;
+import com.chatqy.conversation.ConversationRecord;
+import com.chatqy.conversation.ConversationRepository;
 import com.chatqy.generation.AnswerGenerator;
 import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.ChatStreamEvent;
@@ -36,6 +42,9 @@ import reactor.core.publisher.Flux;
 import tools.jackson.databind.json.JsonMapper;
 
 class ConversationControllerTest {
+
+    private static final CurrentUser USER = new CurrentUser(5L, "tester", "normal");
+    private static final CurrentUser OTHER_USER = new CurrentUser(6L, "other", "normal");
 
     private static final ChatAnswer SAMPLE_ANSWER = new ChatAnswer(
             "周末去人民公园喝茶 [1]。",
@@ -63,38 +72,66 @@ class ConversationControllerTest {
                 .build();
     }
 
+    private static MockHttpServletRequestBuilder asUser(MockHttpServletRequestBuilder builder, CurrentUser user) {
+        return builder.requestAttr(CurrentUser.REQUEST_ATTRIBUTE, user);
+    }
+
     @Test
     void shouldCreateListAndGetConversation() throws Exception {
-        mockMvc.perform(post("/api/conversations")
+        mockMvc.perform(asUser(post("/api/conversations")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"userId\":5,\"corpusId\":7,\"personaSender\":\"张三\"}"))
+                        .content("{\"corpusId\":7,\"personaSender\":\"张三\"}"), USER))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.id").value(1))
                 .andExpect(jsonPath("$.userId").value(5))
                 .andExpect(jsonPath("$.corpusId").value(7))
                 .andExpect(jsonPath("$.personaSender").value("张三"));
 
-        mockMvc.perform(get("/api/conversations").param("userId", "5"))
+        mockMvc.perform(asUser(get("/api/conversations"), USER))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].id").value(1))
                 .andExpect(jsonPath("$[0].corpusId").value(7));
 
-        mockMvc.perform(get("/api/conversations/1"))
+        mockMvc.perform(asUser(get("/api/conversations/1"), USER))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.personaSender").value("张三"));
+    }
 
-        mockMvc.perform(get("/api/conversations").param("userId", "0"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("BAD_REQUEST"));
+    @Test
+    void shouldHideOtherUsersConversationAndAllowRenameDelete() throws Exception {
+        long conversationId = repository.createConversation(5L, 7L, "张三", "旧标题");
+
+        mockMvc.perform(asUser(get("/api/conversations/{id}", conversationId), OTHER_USER))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("CONVERSATION_NOT_FOUND"));
+        mockMvc.perform(asUser(get("/api/conversations/{id}/messages", conversationId), OTHER_USER))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(asUser(post("/api/conversations/{id}/messages", conversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"问题\"}"), OTHER_USER))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(asUser(get("/api/conversations"), OTHER_USER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isEmpty());
+
+        mockMvc.perform(asUser(patch("/api/conversations/{id}", conversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"新标题\"}"), USER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.title").value("新标题"));
+
+        mockMvc.perform(asUser(delete("/api/conversations/{id}", conversationId), USER))
+                .andExpect(status().isNoContent());
+        assertThat(repository.findConversation(conversationId)).isEmpty();
     }
 
     @Test
     void shouldAnswerSynchronouslyAndReturnMessages() throws Exception {
         long conversationId = repository.createConversation(5L, 7L, "张三", null);
 
-        mockMvc.perform(post("/api/conversations/{id}/messages", conversationId)
+        mockMvc.perform(asUser(post("/api/conversations/{id}/messages", conversationId)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"question\":\"周末去哪喝茶？\"}"))
+                        .content("{\"question\":\"周末去哪喝茶？\"}"), USER))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.conversationId").value(conversationId))
                 .andExpect(jsonPath("$.userMessageId").value(1))
@@ -104,7 +141,7 @@ class ConversationControllerTest {
                 .andExpect(jsonPath("$.answer.usage.totalTokens").value(145))
                 .andExpect(jsonPath("$.answer.citations[0].chunkId").value(101));
 
-        mockMvc.perform(get("/api/conversations/{id}/messages", conversationId))
+        mockMvc.perform(asUser(get("/api/conversations/{id}/messages", conversationId), USER))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].role").value("user"))
                 .andExpect(jsonPath("$[0].content").value("周末去哪喝茶？"))
@@ -124,10 +161,10 @@ class ConversationControllerTest {
                 new ChatStreamEvent.Done(SAMPLE_ANSWER));
         long conversationId = repository.createConversation(5L, 7L, "张三", null);
 
-        MvcResult result = mockMvc.perform(post("/api/conversations/{id}/messages/stream", conversationId)
+        MvcResult result = mockMvc.perform(asUser(post("/api/conversations/{id}/messages/stream", conversationId)
                         .contentType(MediaType.APPLICATION_JSON)
                         .accept(MediaType.TEXT_EVENT_STREAM)
-                        .content("{\"question\":\"周末去哪喝茶？\"}"))
+                        .content("{\"question\":\"周末去哪喝茶？\"}"), USER))
                 .andExpect(request().asyncStarted())
                 .andReturn();
 
@@ -136,7 +173,6 @@ class ConversationControllerTest {
                 .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM));
 
         String body = result.getResponse().getContentAsString(StandardCharsets.UTF_8);
-        System.out.println("SSE BODY:\n" + body);
         assertThat(body)
                 .contains("event:delta")
                 .contains("{\"text\":\"周末去\"}")
@@ -152,10 +188,10 @@ class ConversationControllerTest {
         generator.streamFailure = new IllegalStateException("模拟流式失败");
         long conversationId = repository.createConversation(5L, 7L, "张三", null);
 
-        MvcResult result = mockMvc.perform(post("/api/conversations/{id}/messages/stream", conversationId)
+        MvcResult result = mockMvc.perform(asUser(post("/api/conversations/{id}/messages/stream", conversationId)
                         .contentType(MediaType.APPLICATION_JSON)
                         .accept(MediaType.TEXT_EVENT_STREAM)
-                        .content("{\"question\":\"周末去哪喝茶？\"}"))
+                        .content("{\"question\":\"周末去哪喝茶？\"}"), USER))
                 .andExpect(request().asyncStarted())
                 .andReturn();
 
@@ -172,32 +208,32 @@ class ConversationControllerTest {
 
     @Test
     void shouldReturnValidationAndNotFoundErrors() throws Exception {
-        mockMvc.perform(post("/api/conversations")
+        mockMvc.perform(asUser(post("/api/conversations")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"userId\":0,\"corpusId\":7}"))
+                        .content("{\"corpusId\":0}"), USER))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
 
         long conversationId = repository.createConversation(5L, 7L, "张三", null);
-        mockMvc.perform(post("/api/conversations/{id}/messages", conversationId)
+        mockMvc.perform(asUser(post("/api/conversations/{id}/messages", conversationId)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"question\":\"   \"}"))
+                        .content("{\"question\":\"   \"}"), USER))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
 
-        mockMvc.perform(post("/api/conversations/999/messages")
+        mockMvc.perform(asUser(post("/api/conversations/999/messages")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"question\":\"问题\"}"))
+                        .content("{\"question\":\"问题\"}"), USER))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("CONVERSATION_NOT_FOUND"));
 
-        mockMvc.perform(post("/api/conversations/999/messages/stream")
+        mockMvc.perform(asUser(post("/api/conversations/999/messages/stream")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"question\":\"问题\"}"))
+                        .content("{\"question\":\"问题\"}"), USER))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("CONVERSATION_NOT_FOUND"));
 
-        mockMvc.perform(get("/api/conversations/999/messages"))
+        mockMvc.perform(asUser(get("/api/conversations/999/messages"), USER))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("CONVERSATION_NOT_FOUND"));
     }
@@ -226,9 +262,9 @@ class ConversationControllerTest {
         }
     }
 
-    private static class InMemoryConversationRepository implements com.chatqy.conversation.ConversationRepository {
+    private static class InMemoryConversationRepository implements ConversationRepository {
 
-        private final Map<Long, com.chatqy.conversation.ConversationRecord> conversations = new LinkedHashMap<>();
+        private final Map<Long, ConversationRecord> conversations = new LinkedHashMap<>();
         private final Map<Long, List<ChatMessageRecord>> messages = new LinkedHashMap<>();
         private long conversationSeq;
         private long messageSeq;
@@ -237,19 +273,19 @@ class ConversationControllerTest {
         public long createConversation(long userId, long corpusId, String personaSender, String title) {
             long id = ++conversationSeq;
             LocalDateTime now = LocalDateTime.now();
-            conversations.put(id, new com.chatqy.conversation.ConversationRecord(
+            conversations.put(id, new ConversationRecord(
                     id, userId, corpusId, personaSender, title, now, now));
             messages.put(id, new ArrayList<>());
             return id;
         }
 
         @Override
-        public Optional<com.chatqy.conversation.ConversationRecord> findConversation(long conversationId) {
+        public Optional<ConversationRecord> findConversation(long conversationId) {
             return Optional.ofNullable(conversations.get(conversationId));
         }
 
         @Override
-        public List<com.chatqy.conversation.ConversationRecord> listConversationsByUser(long userId) {
+        public List<ConversationRecord> listConversationsByUser(long userId) {
             return conversations.values().stream()
                     .filter(c -> c.userId() == userId)
                     .toList();
@@ -259,7 +295,7 @@ class ConversationControllerTest {
         public void touchConversation(long conversationId) {
             var current = conversations.get(conversationId);
             if (current != null) {
-                conversations.put(conversationId, new com.chatqy.conversation.ConversationRecord(
+                conversations.put(conversationId, new ConversationRecord(
                         current.id(), current.userId(), current.corpusId(), current.personaSender(),
                         current.title(), current.createdAt(), LocalDateTime.now()));
             }
@@ -269,10 +305,26 @@ class ConversationControllerTest {
         public void setTitleIfBlank(long conversationId, String title) {
             var current = conversations.get(conversationId);
             if (current != null && (current.title() == null || current.title().isBlank())) {
-                conversations.put(conversationId, new com.chatqy.conversation.ConversationRecord(
+                conversations.put(conversationId, new ConversationRecord(
                         current.id(), current.userId(), current.corpusId(), current.personaSender(),
                         title, current.createdAt(), current.updatedAt()));
             }
+        }
+
+        @Override
+        public void updateTitle(long conversationId, String title) {
+            var current = conversations.get(conversationId);
+            if (current != null) {
+                conversations.put(conversationId, new ConversationRecord(
+                        current.id(), current.userId(), current.corpusId(), current.personaSender(),
+                        title, current.createdAt(), LocalDateTime.now()));
+            }
+        }
+
+        @Override
+        public void deleteConversation(long conversationId) {
+            conversations.remove(conversationId);
+            messages.remove(conversationId);
         }
 
         @Override

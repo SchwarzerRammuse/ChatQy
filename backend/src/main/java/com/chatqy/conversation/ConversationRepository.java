@@ -20,6 +20,14 @@ public interface ConversationRepository {
     /** 只在标题为空时写入，用于把首条问题作为会话标题。 */
     void setTitleIfBlank(long conversationId, String title);
 
+    default void updateTitle(long conversationId, String title) {
+        throw new UnsupportedOperationException("updateTitle 未实现");
+    }
+
+    default void deleteConversation(long conversationId) {
+        throw new UnsupportedOperationException("deleteConversation 未实现");
+    }
+
     long insertUserMessage(long conversationId, String content);
 
     long insertAssistantMessage(
@@ -31,4 +39,12 @@ public interface ConversationRepository {
             long latencyMs);
 
     List<ChatMessageRecord> listMessages(long conversationId);
+
+    default long sumTokensByConversation(long conversationId) {
+        return 0L;
+    }
+
+    default long sumTokensByUser(long userId) {
+        return 0L;
+    }
 }

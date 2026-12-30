@@ -15,6 +15,10 @@ spring:
   sql:
     init:
       mode: never
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 20MB
   ai:
     openai:
       api-key: ${LLM_API_KEY:}
@@ -45,6 +49,17 @@ logging:
     com.chatqy: INFO
 
 chatqy:
+  auth:
+    # 自签名 token 的 HMAC 密钥，生产环境请通过环境变量 CHATQY_TOKEN_SECRET 覆盖
+    token-secret: ${CHATQY_TOKEN_SECRET:chatqy-dev-secret-change-me}
+    token-ttl-hours: 168
+    bootstrap-admin-username: ${CHATQY_ADMIN_USERNAME:admin}
+    bootstrap-admin-password: ${CHATQY_ADMIN_PASSWORD:admin123}
+  storage:
+    # 原始语料目录，相对当前启动目录（README 约定在 backend 下启动时指向 ../source 或仓库根 source）
+    source-dir: ${CHATQY_SOURCE_DIR:../source}
+  qdrant:
+    http-base-url: http://${QDRANT_HOST:127.0.0.1}:${QDRANT_HTTP_PORT:6333}
   chunking:
     session-gap-minutes: 30
     target-tokens: 300

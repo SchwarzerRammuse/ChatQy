@@ -37,6 +37,12 @@ public class PromptContextBuilder {
     }
 
     public BuiltContext build(List<RerankedChunk> rankedChunks) {
+        return build(rankedChunks, options);
+    }
+
+    /** 使用调用方传入的预算参数，便于会话级覆盖 context 配置。 */
+    public BuiltContext build(List<RerankedChunk> rankedChunks, ContextOptions overrideOptions) {
+        Objects.requireNonNull(overrideOptions, "overrideOptions 不能为空");
         if (rankedChunks == null || rankedChunks.isEmpty()) {
             return BuiltContext.empty();
         }
@@ -58,7 +64,7 @@ public class PromptContextBuilder {
             if (!seenChunkIds.add(chunk.chunkId()) || !seenTexts.add(normalizedText)) {
                 continue;
             }
-            if (citations.size() >= options.maxChunks()) {
+            if (citations.size() >= overrideOptions.maxChunks()) {
                 break;
             }
 
@@ -67,7 +73,7 @@ public class PromptContextBuilder {
             String candidateText = blocks.isEmpty()
                     ? block
                     : String.join("\n\n", blocks) + "\n\n" + block;
-            if (tokenCounter.count(candidateText) > options.maxTokens()) {
+            if (tokenCounter.count(candidateText) > overrideOptions.maxTokens()) {
                 continue;
             }
 

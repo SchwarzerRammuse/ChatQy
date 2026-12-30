@@ -109,6 +109,37 @@ public class JdbcConversationRepository implements ConversationRepository {
     }
 
     @Override
+    public void updateTitle(long conversationId, String title) {
+        jdbcTemplate.update(
+                "UPDATE conversation SET title = ? WHERE id = ?",
+                title, conversationId);
+    }
+
+    @Override
+    public void deleteConversation(long conversationId) {
+        jdbcTemplate.update("DELETE FROM conversation WHERE id = ?", conversationId);
+    }
+
+    @Override
+    public long sumTokensByConversation(long conversationId) {
+        Long sum = jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(total_tokens), 0) FROM chat_message WHERE conversation_id = ?",
+                Long.class, conversationId);
+        return sum == null ? 0L : sum;
+    }
+
+    @Override
+    public long sumTokensByUser(long userId) {
+        Long sum = jdbcTemplate.queryForObject("""
+                SELECT COALESCE(SUM(m.total_tokens), 0)
+                FROM chat_message m
+                JOIN conversation c ON c.id = m.conversation_id
+                WHERE c.user_id = ?
+                """, Long.class, userId);
+        return sum == null ? 0L : sum;
+    }
+
+    @Override
     public long insertUserMessage(long conversationId, String content) {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(connection -> {

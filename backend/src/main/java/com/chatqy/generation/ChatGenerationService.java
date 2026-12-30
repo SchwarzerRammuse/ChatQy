@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 import com.chatqy.importer.chunk.TokenCounter;
 import com.chatqy.retrieval.ChunkSearchService;
 import com.chatqy.retrieval.RerankedChunk;
+import com.chatqy.retrieval.RetrievalRequest;
 
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -31,7 +32,7 @@ public class ChatGenerationService implements AnswerGenerator {
 
     public static final String NO_ANSWER_TEXT = "没有在当前语料中找到与这个问题相关的聊天记录，暂时无法回答。";
 
-    private static final String SYSTEM_PROMPT = """
+    private static final String BASE_SYSTEM_PROMPT = """
             你是 ChatQy 群聊知识库助手。请只依据用户提供的【参考资料】回答：
             1. 尽量使用资料中的原话和细节，不要编造资料里没有的信息；
             2. 在相关句子后标注引用编号，例如 [1]、[2]，编号必须与资料中的编号一致；
@@ -57,9 +58,15 @@ public class ChatGenerationService implements AnswerGenerator {
 
     @Override
     public ChatAnswer answer(long corpusId, String question) {
+        return answer(corpusId, null, question, null);
+    }
+
+    @Override
+    public ChatAnswer answer(
+            long corpusId, String personaSender, String question, GenerationParams params) {
         validateQuestion(corpusId, question);
         String trimmedQuestion = question.trim();
-        PreparedPrompt prepared = prepare(corpusId, trimmedQuestion);
+        PreparedPrompt prepared = prepare(corpusId, trimmedQuestion, personaSender, params);
 
         BuiltContext context = prepared.context();
         if (context.citations().isEmpty()) {
@@ -71,7 +78,7 @@ public class ChatGenerationService implements AnswerGenerator {
         ChatResponse response;
         try {
             response = chatClient.prompt()
-                    .system(SYSTEM_PROMPT)
+                    .system(prepared.systemPrompt())
                     .user(prepared.userPrompt())
                     .call()
                     .chatResponse();
@@ -82,19 +89,26 @@ public class ChatGenerationService implements AnswerGenerator {
 
         String answerText = extractAnswer(response);
         TokenUsage usage = resolveUsage(
-                extractUsage(response), SYSTEM_PROMPT, prepared.userPrompt(), answerText);
+                extractUsage(response), prepared.systemPrompt(), prepared.userPrompt(), answerText);
         String model = extractModel(response, "unknown");
         long elapsedMs = elapsedMillis(prepared.startNanos());
-        log.info("RAG 回答完成：corpusId={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
-                corpusId, context.citations().size(), usage.promptTokens(), usage.completionTokens(), elapsedMs);
+        log.info("RAG 回答完成：corpusId={}，persona={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
+                corpusId, safePersona(personaSender), context.citations().size(),
+                usage.promptTokens(), usage.completionTokens(), elapsedMs);
         return new ChatAnswer(answerText, context.citations(), usage, model, elapsedMs, true);
     }
 
     @Override
     public Flux<ChatStreamEvent> stream(long corpusId, String question) {
+        return stream(corpusId, null, question, null);
+    }
+
+    @Override
+    public Flux<ChatStreamEvent> stream(
+            long corpusId, String personaSender, String question, GenerationParams params) {
         validateQuestion(corpusId, question);
         String trimmedQuestion = question.trim();
-        PreparedPrompt prepared = prepare(corpusId, trimmedQuestion);
+        PreparedPrompt prepared = prepare(corpusId, trimmedQuestion, personaSender, params);
         BuiltContext context = prepared.context();
 
         if (context.citations().isEmpty()) {
@@ -113,7 +127,7 @@ public class ChatGenerationService implements AnswerGenerator {
             AtomicReference<String> modelRef = new AtomicReference<>("unknown");
 
             Flux<ChatStreamEvent> deltas = chatClient.prompt()
-                    .system(SYSTEM_PROMPT)
+                    .system(prepared.systemPrompt())
                     .user(prepared.userPrompt())
                     .stream()
                     .chatResponse()
@@ -149,11 +163,12 @@ public class ChatGenerationService implements AnswerGenerator {
                 }
                 long elapsedMs = elapsedMillis(prepared.startNanos());
                 TokenUsage usage = resolveUsage(
-                        usageRef.get(), SYSTEM_PROMPT, prepared.userPrompt(), answerText);
+                        usageRef.get(), prepared.systemPrompt(), prepared.userPrompt(), answerText);
                 ChatAnswer answer = new ChatAnswer(
                         answerText, context.citations(), usage, modelRef.get(), elapsedMs, true);
-                log.info("RAG 流式回答完成：corpusId={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
-                        corpusId, context.citations().size(), usage.promptTokens(), usage.completionTokens(), elapsedMs);
+                log.info("RAG 流式回答完成：corpusId={}，persona={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
+                        corpusId, safePersona(personaSender), context.citations().size(),
+                        usage.promptTokens(), usage.completionTokens(), elapsedMs);
                 return Mono.just(new ChatStreamEvent.Done(answer));
             });
 
@@ -161,14 +176,29 @@ public class ChatGenerationService implements AnswerGenerator {
         });
     }
 
-    private PreparedPrompt prepare(long corpusId, String question) {
+    private PreparedPrompt prepare(
+            long corpusId, String question, String personaSender, GenerationParams params) {
         long startNanos = System.nanoTime();
-        List<RerankedChunk> chunks = searchService.search(corpusId, question);
-        BuiltContext context = contextBuilder.build(chunks);
+        List<RerankedChunk> chunks;
+        BuiltContext context;
+        if (params == null) {
+            chunks = searchService.search(corpusId, question);
+            context = contextBuilder.build(chunks);
+        } else {
+            RetrievalRequest coarseRequest = new RetrievalRequest(
+                    corpusId,
+                    question,
+                    params.candidateTopK(),
+                    params.similarityThreshold(),
+                    List.of());
+            chunks = searchService.search(coarseRequest, params.rerankTopN());
+            context = contextBuilder.build(chunks, params.toContextOptions());
+        }
+        String systemPrompt = buildSystemPrompt(personaSender);
         String userPrompt = context.citations().isEmpty()
                 ? ""
                 : buildUserPrompt(question, context.text());
-        return new PreparedPrompt(context, userPrompt, startNanos);
+        return new PreparedPrompt(context, systemPrompt, userPrompt, startNanos);
     }
 
     private static void validateQuestion(long corpusId, String question) {
@@ -178,6 +208,16 @@ public class ChatGenerationService implements AnswerGenerator {
         if (question == null || question.isBlank()) {
             throw new IllegalArgumentException("question 不能为空");
         }
+    }
+
+    private static String buildSystemPrompt(String personaSender) {
+        if (personaSender == null || personaSender.isBlank()) {
+            return BASE_SYSTEM_PROMPT;
+        }
+        return BASE_SYSTEM_PROMPT
+                + "\n5. 你正在模拟群聊成员「" + personaSender.trim()
+                + "」：请用该成员的第一人称口吻和群聊风格回答，但仍只能依据参考资料，"
+                + "不能编造该成员没说过或资料里没有的信息。\n";
     }
 
     private String buildUserPrompt(String question, String contextText) {
@@ -256,6 +296,10 @@ public class ChatGenerationService implements AnswerGenerator {
         return (System.nanoTime() - startNanos) / 1_000_000;
     }
 
-    private record PreparedPrompt(BuiltContext context, String userPrompt, long startNanos) {
+    private static String safePersona(String personaSender) {
+        return personaSender == null || personaSender.isBlank() ? "通用" : personaSender.trim();
+    }
+
+    private record PreparedPrompt(BuiltContext context, String systemPrompt, String userPrompt, long startNanos) {
     }
 }

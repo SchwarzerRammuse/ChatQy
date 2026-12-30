@@ -11,9 +11,15 @@ import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
+import com.chatqy.auth.AuthException;
 import com.chatqy.conversation.ConversationNotFoundException;
+import com.chatqy.conversation.TokenQuotaExceededException;
 import com.chatqy.generation.ChatGenerationException;
+import com.chatqy.importer.service.CorpusImportException;
+import com.chatqy.manage.ManageResourceNotFoundException;
+import com.chatqy.manage.QdrantAdminException;
 import com.chatqy.rerank.RerankException;
 import com.chatqy.retrieval.RetrievalException;
 import com.chatqy.web.dto.ApiErrorResponse;
@@ -24,10 +30,48 @@ public class ApiExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
 
+    @ExceptionHandler(AuthException.class)
+    public ResponseEntity<ApiErrorResponse> handleAuth(AuthException ex) {
+        return ResponseEntity.status(ex.kind().httpStatus())
+                .body(new ApiErrorResponse(ex.kind().code(), ex.getMessage()));
+    }
+
     @ExceptionHandler(ConversationNotFoundException.class)
     public ResponseEntity<ApiErrorResponse> handleNotFound(ConversationNotFoundException ex) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
                 .body(new ApiErrorResponse("CONVERSATION_NOT_FOUND", ex.getMessage()));
+    }
+
+    @ExceptionHandler(TokenQuotaExceededException.class)
+    public ResponseEntity<ApiErrorResponse> handleQuota(TokenQuotaExceededException ex) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .body(new ApiErrorResponse("TOKEN_QUOTA_EXCEEDED", ex.getMessage()));
+    }
+
+    @ExceptionHandler(ManageResourceNotFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleManageNotFound(ManageResourceNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(new ApiErrorResponse("NOT_FOUND", ex.getMessage()));
+    }
+
+    @ExceptionHandler(CorpusImportException.class)
+    public ResponseEntity<ApiErrorResponse> handleImportError(CorpusImportException ex) {
+        log.warn("语料导入失败：{}", ex.getMessage());
+        return ResponseEntity.badRequest()
+                .body(new ApiErrorResponse("IMPORT_ERROR", ex.getMessage()));
+    }
+
+    @ExceptionHandler(QdrantAdminException.class)
+    public ResponseEntity<ApiErrorResponse> handleQdrantAdmin(QdrantAdminException ex) {
+        log.warn("Qdrant 管理操作失败：{}", ex.getMessage(), ex);
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                .body(new ApiErrorResponse("QDRANT_ADMIN_ERROR", "Qdrant 操作失败，请确认 Qdrant 已启动"));
+    }
+
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public ResponseEntity<ApiErrorResponse> handleUploadTooLarge(MaxUploadSizeExceededException ex) {
+        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                .body(new ApiErrorResponse("UPLOAD_TOO_LARGE", "上传文件超过大小限制"));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

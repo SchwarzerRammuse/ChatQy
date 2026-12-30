@@ -152,11 +152,64 @@ class ConversationChatServiceTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void shouldPassPersonaAndEffectiveParamsAndEnforceOwnershipAndQuota() {
+        InMemoryConversationRepository repository = new InMemoryConversationRepository();
+        long conversationId = repository.createConversation(5L, 7L, "张三", null);
+        FakeAnswerGenerator generator = new FakeAnswerGenerator(SAMPLE_ANSWER);
+        com.chatqy.runtime.EffectiveParams customParams = new com.chatqy.runtime.EffectiveParams(
+                12, 0.25, 3, 800, 4, 0, 0);
+        ConversationChatService service = new ConversationChatService(
+                repository, generator, id -> customParams);
+
+        ChatExchange exchange = service.askForUser(conversationId, 5L, "周末去哪喝茶？");
+        assertThat(exchange.answer()).isEqualTo(SAMPLE_ANSWER);
+        assertThat(generator.lastPersona).isEqualTo("张三");
+        assertThat(generator.lastParams.candidateTopK()).isEqualTo(12);
+        assertThat(generator.lastParams.similarityThreshold()).isEqualTo(0.25);
+        assertThat(generator.lastParams.rerankTopN()).isEqualTo(3);
+        assertThat(generator.lastParams.contextMaxTokens()).isEqualTo(800);
+        assertThat(generator.lastParams.contextMaxChunks()).isEqualTo(4);
+
+        assertThatThrownBy(() -> service.askForUser(conversationId, 99L, "问题"))
+                .isInstanceOf(ConversationNotFoundException.class);
+        assertThatThrownBy(() -> service.listMessagesForUser(conversationId, 99L))
+                .isInstanceOf(ConversationNotFoundException.class);
+
+        ConversationChatService renamed = new ConversationChatService(
+                repository, generator, id -> new com.chatqy.runtime.EffectiveParams(
+                12, 0.25, 3, 800, 4, 100, 100));
+        repository.userTokens.put(5L, 100L);
+        assertThatThrownBy(() -> renamed.askForUser(conversationId, 5L, "再来一个问题"))
+                .isInstanceOf(TokenQuotaExceededException.class)
+                .hasMessageContaining("用户累计 token");
+        assertThat(repository.listMessages(conversationId)).hasSize(2);
+    }
+
+    @Test
+    void shouldRenameAndDeleteOwnedConversation() {
+        InMemoryConversationRepository repository = new InMemoryConversationRepository();
+        ConversationChatService service = new ConversationChatService(repository, new FakeAnswerGenerator(SAMPLE_ANSWER));
+        long conversationId = service.createConversation(5L, 7L, "张三", "旧标题");
+
+        ConversationRecord renamed = service.renameConversation(conversationId, 5L, "  新标题  ");
+        assertThat(renamed.title()).isEqualTo("新标题");
+        assertThatThrownBy(() -> service.renameConversation(conversationId, 9L, "抢改"))
+                .isInstanceOf(ConversationNotFoundException.class);
+
+        service.deleteConversation(conversationId, 5L);
+        assertThat(repository.findConversation(conversationId)).isEmpty();
+        assertThatThrownBy(() -> service.deleteConversation(conversationId, 5L))
+                .isInstanceOf(ConversationNotFoundException.class);
+    }
+
     private static class FakeAnswerGenerator implements AnswerGenerator {
 
         private final ChatAnswer answer;
         long lastCorpusId;
         String lastQuestion;
+        String lastPersona;
+        com.chatqy.generation.GenerationParams lastParams;
         List<ChatStreamEvent> streamEvents = List.of();
         RuntimeException streamFailure;
 
@@ -172,6 +225,17 @@ class ConversationChatServiceTest {
         }
 
         @Override
+        public ChatAnswer answer(
+                long corpusId,
+                String personaSender,
+                String question,
+                com.chatqy.generation.GenerationParams params) {
+            lastPersona = personaSender;
+            lastParams = params;
+            return answer(corpusId, question);
+        }
+
+        @Override
         public Flux<ChatStreamEvent> stream(long corpusId, String question) {
             lastCorpusId = corpusId;
             lastQuestion = question;
@@ -180,12 +244,24 @@ class ConversationChatServiceTest {
             }
             return Flux.fromIterable(streamEvents);
         }
+
+        @Override
+        public Flux<ChatStreamEvent> stream(
+                long corpusId,
+                String personaSender,
+                String question,
+                com.chatqy.generation.GenerationParams params) {
+            lastPersona = personaSender;
+            lastParams = params;
+            return stream(corpusId, question);
+        }
     }
 
     private static class InMemoryConversationRepository implements ConversationRepository {
 
         private final Map<Long, ConversationRecord> conversations = new LinkedHashMap<>();
         private final Map<Long, List<ChatMessageRecord>> messages = new LinkedHashMap<>();
+        private final Map<Long, Long> userTokens = new LinkedHashMap<>();
         private long conversationSeq;
         private long messageSeq;
         int touchCalls;
@@ -231,6 +307,27 @@ class ConversationChatServiceTest {
                         current.id(), current.userId(), current.corpusId(), current.personaSender(),
                         title, current.createdAt(), current.updatedAt()));
             }
+        }
+
+        @Override
+        public void updateTitle(long conversationId, String title) {
+            ConversationRecord current = conversations.get(conversationId);
+            if (current != null) {
+                conversations.put(conversationId, new ConversationRecord(
+                        current.id(), current.userId(), current.corpusId(), current.personaSender(),
+                        title, current.createdAt(), LocalDateTime.now()));
+            }
+        }
+
+        @Override
+        public void deleteConversation(long conversationId) {
+            conversations.remove(conversationId);
+            messages.remove(conversationId);
+        }
+
+        @Override
+        public long sumTokensByUser(long userId) {
+            return userTokens.getOrDefault(userId, 0L);
         }
 
         @Override

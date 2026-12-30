@@ -228,6 +228,31 @@ class ChatGenerationServiceTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void shouldUsePersonaAndCustomGenerationParams() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(singleDocument());
+        FakeRerankClient rerankClient = new FakeRerankClient(List.of(new RerankItem(0, 0.9)));
+        ChunkSearchService searchService = searchService(vectorStore, rerankClient);
+        FakeChatModel chatModel = new FakeChatModel();
+        chatModel.response = response("我觉得去人民公园喝茶安逸 [1]。", 80, 20, 100);
+        ChatGenerationService service = generationService(searchService, chatModel);
+
+        ChatAnswer answer = service.answer(
+                7L,
+                "张三",
+                "周末去哪喝茶？",
+                new GenerationParams(5, 0.35, 2, 1000, 3));
+
+        assertThat(answer.answered()).isTrue();
+        assertThat(rerankClient.lastTopN).isEqualTo(2);
+        assertThat(chatModel.lastPrompt.getSystemMessage().getText())
+                .contains("模拟群聊成员")
+                .contains("张三");
+        assertThat(chatModel.lastPrompt.getUserMessage().getText())
+                .contains("周末去哪喝茶？");
+    }
+
     private static ChunkSearchService searchService(FakeVectorStore vectorStore, RerankClient rerankClient) {
         ChunkRetrievalService retriever = new ChunkRetrievalService(vectorStore, new RetrievalOptions(10, 0.0));
         return new ChunkSearchService(
@@ -305,6 +330,7 @@ class ChatGenerationServiceTest {
 
         private final List<RerankItem> results;
         int calls;
+        int lastTopN;
 
         FakeRerankClient(List<RerankItem> results) {
             this.results = results;
@@ -313,6 +339,7 @@ class ChatGenerationServiceTest {
         @Override
         public List<RerankItem> rerank(String query, List<String> documents, int topN) {
             calls++;
+            lastTopN = topN;
             return results;
         }
     }
