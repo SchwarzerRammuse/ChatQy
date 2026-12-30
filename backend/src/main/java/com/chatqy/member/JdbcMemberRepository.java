@@ -13,6 +13,8 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Repository;
 
+import com.chatqy.retrieval.SpeakerScope;
+
 /** MySQL 版群友与发言人映射 Repository。 */
 @Repository
 public class JdbcMemberRepository implements MemberRepository {
@@ -103,6 +105,19 @@ public class JdbcMemberRepository implements MemberRepository {
                 SELECT_SPEAKER_ROWS_SQL.formatted("AND cm.corpus_id = ?"),
                 (rs, rowNum) -> mapSpeakerRow(rs),
                 corpusId);
+    }
+
+    @Override
+    public List<SpeakerScope> listSpeakerScopes(long memberId) {
+        return jdbcTemplate.query("""
+                SELECT corpus_id, speaker
+                FROM corpus_speaker_member
+                WHERE member_id = ?
+                ORDER BY corpus_id ASC, speaker ASC
+                """,
+                (rs, rowNum) -> new SpeakerScope(
+                        rs.getLong("corpus_id"), rs.getString("speaker")),
+                memberId);
     }
 
     @Override

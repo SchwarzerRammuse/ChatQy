@@ -28,7 +28,7 @@ class RuntimeConfigServiceTest {
         service = new RuntimeConfigService(
                 repository,
                 new RetrievalOptions(10, 0.0),
-                new RerankOptions(30, 5),
+                new RerankOptions(30, 5, 0.2),
                 new ContextOptions(2000, 5));
     }
 
@@ -38,6 +38,7 @@ class RuntimeConfigServiceTest {
         assertThat(params.candidateTopK()).isEqualTo(30);
         assertThat(params.similarityThreshold()).isEqualTo(0.0);
         assertThat(params.rerankTopN()).isEqualTo(5);
+        assertThat(params.rerankMinScore()).isEqualTo(0.2);
         assertThat(params.contextMaxTokens()).isEqualTo(2000);
         assertThat(params.contextMaxChunks()).isEqualTo(5);
         assertThat(params.userMaxTokens()).isZero();
@@ -49,21 +50,25 @@ class RuntimeConfigServiceTest {
         service.upsertGlobal(Map.of(
                 RuntimeConfigService.KEY_CANDIDATE_TOP_K, "40",
                 RuntimeConfigService.KEY_RERANK_TOP_N, "8",
+                RuntimeConfigService.KEY_RERANK_MIN_SCORE, "0.25",
                 RuntimeConfigService.KEY_CONTEXT_MAX_CHUNKS, "6"));
         service.upsertConversation(9L, Map.of(
                 RuntimeConfigService.KEY_CANDIDATE_TOP_K, "25",
                 RuntimeConfigService.KEY_RERANK_TOP_N, "4",
+                RuntimeConfigService.KEY_RERANK_MIN_SCORE, "0.15",
                 RuntimeConfigService.KEY_SIMILARITY_THRESHOLD, "0.35",
                 RuntimeConfigService.KEY_USER_MAX_TOKENS, "5000"));
 
         EffectiveParams global = service.resolveGlobal();
         assertThat(global.candidateTopK()).isEqualTo(40);
         assertThat(global.rerankTopN()).isEqualTo(8);
+        assertThat(global.rerankMinScore()).isEqualTo(0.25);
         assertThat(global.contextMaxChunks()).isEqualTo(6);
 
         EffectiveParams local = service.resolve(9L);
         assertThat(local.candidateTopK()).isEqualTo(25);
         assertThat(local.rerankTopN()).isEqualTo(4);
+        assertThat(local.rerankMinScore()).isEqualTo(0.15);
         assertThat(local.similarityThreshold()).isEqualTo(0.35);
         assertThat(local.contextMaxChunks()).isEqualTo(6);
         assertThat(local.userMaxTokens()).isEqualTo(5000);
@@ -80,6 +85,10 @@ class RuntimeConfigServiceTest {
         assertThatThrownBy(() -> service.upsertGlobal(Map.of(RuntimeConfigService.KEY_RERANK_TOP_N, "0")))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> service.upsertGlobal(Map.of(RuntimeConfigService.KEY_SIMILARITY_THRESHOLD, "1.2")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.upsertGlobal(Map.of(RuntimeConfigService.KEY_RERANK_MIN_SCORE, "1.2")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.upsertGlobal(Map.of(RuntimeConfigService.KEY_RERANK_MIN_SCORE, "-0.1")))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> service.upsertGlobal(Map.of(RuntimeConfigService.KEY_RERANK_TOP_N, "50")))
                 .isInstanceOf(IllegalArgumentException.class)

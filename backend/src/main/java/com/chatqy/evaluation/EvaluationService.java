@@ -106,6 +106,7 @@ public class EvaluationService {
         paramSnapshot.put("candidate_top_k", params.candidateTopK());
         paramSnapshot.put("similarity_threshold", params.similarityThreshold());
         paramSnapshot.put("rerank_top_n", params.rerankTopN());
+        paramSnapshot.put("rerank_min_score", params.rerankMinScore());
         paramSnapshot.put("context_max_tokens", params.contextMaxTokens());
         paramSnapshot.put("context_max_chunks", params.contextMaxChunks());
 
@@ -117,7 +118,8 @@ public class EvaluationService {
                     params.candidateTopK(),
                     params.similarityThreshold(),
                     List.of());
-            List<RerankedChunk> ranked = chunkSearchService.search(request, params.rerankTopN());
+            List<RerankedChunk> ranked = chunkSearchService.search(
+                    request, params.rerankTopN(), params.rerankMinScore());
             List<Long> rankedIds = ranked.stream().map(item -> item.chunk().chunkId()).toList();
             List<EvaluationMetrics.MetricAtK> metrics = EvaluationMetrics.compute(
                     rankedIds,

@@ -1,5 +1,9 @@
 package com.chatqy.generation;
 
+import java.util.List;
+
+import com.chatqy.retrieval.SpeakerScope;
+
 import reactor.core.publisher.Flux;
 
 /** 生成阶段统一的回答接口，便于同步回答和流式回答复用。 */
@@ -11,9 +15,29 @@ public interface AnswerGenerator {
         return answer(question);
     }
 
+    /**
+     * 带人设检索范围回答：speakerScopes 为 null 表示全库；非 null 时只允许命中这些 (corpus_id, speaker)。
+     * 默认实现退回 3 参版本，方便旧测试替身兼容。
+     */
+    default ChatAnswer answer(
+            String personaSender,
+            List<SpeakerScope> speakerScopes,
+            String question,
+            GenerationParams params) {
+        return answer(personaSender, question, params);
+    }
+
     Flux<ChatStreamEvent> stream(String question);
 
     default Flux<ChatStreamEvent> stream(String personaSender, String question, GenerationParams params) {
         return stream(question);
+    }
+
+    default Flux<ChatStreamEvent> stream(
+            String personaSender,
+            List<SpeakerScope> speakerScopes,
+            String question,
+            GenerationParams params) {
+        return stream(personaSender, question, params);
     }
 }

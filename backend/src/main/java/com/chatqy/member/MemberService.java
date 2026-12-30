@@ -11,6 +11,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 
 import com.chatqy.manage.ManageResourceNotFoundException;
+import com.chatqy.retrieval.SpeakerScope;
 
 /** 真实群友（模拟人设）与语料发言人昵称映射的业务逻辑。 */
 @Service
@@ -160,6 +161,14 @@ public class MemberService implements MemberLookup {
             return Optional.empty();
         }
         return repository.findMember(memberId);
+    }
+
+    @Override
+    public List<SpeakerScope> findSpeakerScopes(long memberId) {
+        if (memberId <= 0) {
+            return List.of();
+        }
+        return repository.listSpeakerScopes(memberId);
     }
 
     private MemberSummary loadSummary(long memberId) {

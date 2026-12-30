@@ -19,6 +19,7 @@ import com.chatqy.generation.Citation;
 import com.chatqy.generation.TokenUsage;
 import com.chatqy.member.GroupMember;
 import com.chatqy.member.MemberLookup;
+import com.chatqy.retrieval.SpeakerScope;
 
 import reactor.core.publisher.Flux;
 
@@ -39,9 +40,21 @@ class ConversationChatServiceTest {
 
     private static MemberLookup memberLookup() {
         LocalDateTime now = LocalDateTime.of(2025, 1, 1, 0, 0);
-        return id -> id == ZHANG_SAN_MEMBER_ID
-                ? Optional.of(new GroupMember(ZHANG_SAN_MEMBER_ID, "张三", now, now))
-                : Optional.empty();
+        return new MemberLookup() {
+            @Override
+            public Optional<GroupMember> findSelectableMember(long memberId) {
+                return memberId == ZHANG_SAN_MEMBER_ID
+                        ? Optional.of(new GroupMember(ZHANG_SAN_MEMBER_ID, "张三", now, now))
+                        : Optional.empty();
+            }
+
+            @Override
+            public List<SpeakerScope> findSpeakerScopes(long memberId) {
+                return memberId == ZHANG_SAN_MEMBER_ID
+                        ? List.of(new SpeakerScope(7L, "张三"))
+                        : List.of();
+            }
+        };
     }
 
     @Test
@@ -197,16 +210,18 @@ class ConversationChatServiceTest {
         long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
         FakeAnswerGenerator generator = new FakeAnswerGenerator(SAMPLE_ANSWER);
         com.chatqy.runtime.EffectiveParams customParams = new com.chatqy.runtime.EffectiveParams(
-                12, 0.25, 3, 800, 4, 0, 0);
+                12, 0.25, 3, 0.2, 800, 4, 0, 0);
         ConversationChatService service = new ConversationChatService(
                 repository, generator, id -> customParams, memberLookup());
 
         ChatExchange exchange = service.askForUser(conversationId, 5L, "周末去哪喝茶？");
         assertThat(exchange.answer()).isEqualTo(SAMPLE_ANSWER);
         assertThat(generator.lastPersona).isEqualTo("张三");
+        assertThat(generator.lastScopes).containsExactly(new SpeakerScope(7L, "张三"));
         assertThat(generator.lastParams.candidateTopK()).isEqualTo(12);
         assertThat(generator.lastParams.similarityThreshold()).isEqualTo(0.25);
         assertThat(generator.lastParams.rerankTopN()).isEqualTo(3);
+        assertThat(generator.lastParams.rerankMinScore()).isEqualTo(0.2);
         assertThat(generator.lastParams.contextMaxTokens()).isEqualTo(800);
         assertThat(generator.lastParams.contextMaxChunks()).isEqualTo(4);
 
@@ -217,7 +232,7 @@ class ConversationChatServiceTest {
 
         ConversationChatService renamed = new ConversationChatService(
                 repository, generator, id -> new com.chatqy.runtime.EffectiveParams(
-                12, 0.25, 3, 800, 4, 100, 100), memberLookup());
+                12, 0.25, 3, 0.2, 800, 4, 100, 100), memberLookup());
         repository.userTokens.put(5L, 100L);
         assertThatThrownBy(() -> renamed.askForUser(conversationId, 5L, "再来一个问题"))
                 .isInstanceOf(TokenQuotaExceededException.class)
@@ -249,6 +264,7 @@ class ConversationChatServiceTest {
         private final ChatAnswer answer;
         String lastQuestion;
         String lastPersona;
+        List<SpeakerScope> lastScopes;
         com.chatqy.generation.GenerationParams lastParams;
         List<ChatStreamEvent> streamEvents = List.of();
         RuntimeException streamFailure;
@@ -274,6 +290,16 @@ class ConversationChatServiceTest {
         }
 
         @Override
+        public ChatAnswer answer(
+                String personaSender,
+                List<SpeakerScope> speakerScopes,
+                String question,
+                com.chatqy.generation.GenerationParams params) {
+            lastScopes = speakerScopes;
+            return answer(personaSender, question, params);
+        }
+
+        @Override
         public Flux<ChatStreamEvent> stream(String question) {
             lastQuestion = question;
             if (streamFailure != null) {
@@ -290,6 +316,16 @@ class ConversationChatServiceTest {
             lastPersona = personaSender;
             lastParams = params;
             return stream(question);
+        }
+
+        @Override
+        public Flux<ChatStreamEvent> stream(
+                String personaSender,
+                List<SpeakerScope> speakerScopes,
+                String question,
+                com.chatqy.generation.GenerationParams params) {
+            lastScopes = speakerScopes;
+            return stream(personaSender, question, params);
         }
     }
 

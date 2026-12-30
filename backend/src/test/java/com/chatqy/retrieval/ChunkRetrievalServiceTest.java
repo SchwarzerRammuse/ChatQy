@@ -83,6 +83,46 @@ class ChunkRetrievalServiceTest {
     }
 
     @Test
+    void shouldBuildOrOfAndFilterForPersonaScopes() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        ChunkRetrievalService service = new ChunkRetrievalService(
+                vectorStore, new RetrievalOptions(10, 0.0));
+        RetrievalRequest request = new RetrievalRequest(
+                "黄丽萍是谁",
+                30,
+                0.0,
+                List.of(),
+                List.of(new SpeakerScope(12L, "小忠哥"), new SpeakerScope(17L, "小忠哥")));
+
+        service.search(request);
+
+        Filter.Expression filter = vectorStore.lastRequest.getFilterExpression();
+        assertThat(filter).isNotNull();
+        assertThat(filter.type()).isEqualTo(ExpressionType.OR);
+        Filter.Expression left = (Filter.Expression) filter.left();
+        Filter.Expression right = (Filter.Expression) filter.right();
+        assertThat(left.type()).isEqualTo(ExpressionType.AND);
+        assertThat(right.type()).isEqualTo(ExpressionType.AND);
+        assertThat(filter.toString()).contains("corpus_id").contains("speakers")
+                .contains("小忠哥");
+    }
+
+    @Test
+    void shouldReturnEmptyWithoutCallingVectorStoreWhenPersonaScopeListIsEmpty() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(document(
+                "id-a", "切片", 101, 7, 1, 20, List.of("张三"),
+                LocalDateTime.of(2025, 5, 1, 9, 0), 0.8));
+        ChunkRetrievalService service = new ChunkRetrievalService(
+                vectorStore, new RetrievalOptions(10, 0.0));
+        RetrievalRequest request = new RetrievalRequest(
+                "问题", 10, 0.0, List.of(), List.of());
+
+        assertThat(service.search(request)).isEmpty();
+        assertThat(vectorStore.lastRequest).isNull();
+    }
+
+    @Test
     void shouldReturnEmptyListWhenNoDocumentsRetrieved() {
         FakeVectorStore vectorStore = new FakeVectorStore();
         ChunkRetrievalService service = new ChunkRetrievalService(
@@ -118,6 +158,12 @@ class ChunkRetrievalServiceTest {
         assertThatThrownBy(() -> new RetrievalRequest("q", 5, -0.1, List.of()))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(new RetrievalRequest("q", 5, 0.0, null).speakers()).isEmpty();
+        assertThat(new RetrievalRequest("q", 5, 0.0, List.of(), null).restrictedToPersona()).isFalse();
+        assertThat(new RetrievalRequest("q", 5, 0.0, List.of(), List.of()).restrictedToPersona()).isTrue();
+        assertThatThrownBy(() -> new RetrievalOptions(5, 0.0, 0, 60))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new RetrievalOptions(5, 0.0, 30, 0))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static Document document(

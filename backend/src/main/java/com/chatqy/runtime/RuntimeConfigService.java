@@ -34,6 +34,7 @@ public class RuntimeConfigService implements RuntimeParamProvider {
     public static final String KEY_CANDIDATE_TOP_K = "rerank.candidate_top_k";
     public static final String KEY_SIMILARITY_THRESHOLD = "retrieval.similarity_threshold";
     public static final String KEY_RERANK_TOP_N = "rerank.top_n";
+    public static final String KEY_RERANK_MIN_SCORE = "rerank.min_score";
     public static final String KEY_CONTEXT_MAX_TOKENS = "context.max_tokens";
     public static final String KEY_CONTEXT_MAX_CHUNKS = "context.max_chunks";
     public static final String KEY_USER_MAX_TOKENS = "quota.user_max_tokens";
@@ -78,6 +79,10 @@ public class RuntimeConfigService implements RuntimeParamProvider {
                 KEY_RERANK_TOP_N, "rerank", "int",
                 String.valueOf(rerankDefaults.topN()),
                 "rerank 精排后保留条数 topN（不能大于 candidateTopK）", 1, 100));
+        add(map, new Definition(
+                KEY_RERANK_MIN_SCORE, "rerank", "double",
+                String.valueOf(rerankDefaults.minScore()),
+                "rerank 最低相关度阈值（低于该分丢弃，0 表示关闭）", 0, 1));
         add(map, new Definition(
                 KEY_CONTEXT_MAX_TOKENS, "context", "int",
                 String.valueOf(contextDefaults.maxTokens()),
@@ -185,6 +190,7 @@ public class RuntimeConfigService implements RuntimeParamProvider {
         int candidateTopK = parseInt(values, defaults, KEY_CANDIDATE_TOP_K);
         double threshold = parseDouble(values, defaults, KEY_SIMILARITY_THRESHOLD);
         int topN = parseInt(values, defaults, KEY_RERANK_TOP_N);
+        double rerankMinScore = parseDouble(values, defaults, KEY_RERANK_MIN_SCORE);
         int maxTokens = parseInt(values, defaults, KEY_CONTEXT_MAX_TOKENS);
         int maxChunks = parseInt(values, defaults, KEY_CONTEXT_MAX_CHUNKS);
         long userQuota = parseLong(values, defaults, KEY_USER_MAX_TOKENS);
@@ -198,7 +204,8 @@ public class RuntimeConfigService implements RuntimeParamProvider {
         }
         try {
             return new EffectiveParams(
-                    candidateTopK, threshold, topN, maxTokens, maxChunks, userQuota, conversationQuota);
+                    candidateTopK, threshold, topN, rerankMinScore,
+                    maxTokens, maxChunks, userQuota, conversationQuota);
         } catch (IllegalArgumentException ex) {
             log.warn("runtime_config 参数不合法，回退默认值：{}", ex.getMessage());
             return defaultEffective();
@@ -210,6 +217,7 @@ public class RuntimeConfigService implements RuntimeParamProvider {
                 rerankDefaults.candidateTopK(),
                 retrievalDefaults.similarityThreshold(),
                 rerankDefaults.topN(),
+                rerankDefaults.minScore(),
                 contextDefaults.maxTokens(),
                 contextDefaults.maxChunks(),
                 0, 0);
@@ -221,6 +229,7 @@ public class RuntimeConfigService implements RuntimeParamProvider {
         result.put(KEY_CANDIDATE_TOP_K, String.valueOf(defaults.candidateTopK()));
         result.put(KEY_SIMILARITY_THRESHOLD, String.valueOf(defaults.similarityThreshold()));
         result.put(KEY_RERANK_TOP_N, String.valueOf(defaults.rerankTopN()));
+        result.put(KEY_RERANK_MIN_SCORE, String.valueOf(defaults.rerankMinScore()));
         result.put(KEY_CONTEXT_MAX_TOKENS, String.valueOf(defaults.contextMaxTokens()));
         result.put(KEY_CONTEXT_MAX_CHUNKS, String.valueOf(defaults.contextMaxChunks()));
         result.put(KEY_USER_MAX_TOKENS, "0");

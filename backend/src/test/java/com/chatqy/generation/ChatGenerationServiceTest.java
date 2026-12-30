@@ -26,6 +26,7 @@ import org.springframework.ai.vectorstore.filter.Filter;
 import com.chatqy.importer.chunk.TokenCounter;
 import com.chatqy.retrieval.ChunkRetrievalService;
 import com.chatqy.retrieval.ChunkSearchService;
+import com.chatqy.retrieval.KeywordRetriever;
 import com.chatqy.retrieval.RetrievalOptions;
 import com.chatqy.rerank.RerankClient;
 import com.chatqy.rerank.RerankItem;
@@ -250,8 +251,9 @@ class ChatGenerationServiceTest {
 
     private static ChunkSearchService searchService(FakeVectorStore vectorStore, RerankClient rerankClient) {
         ChunkRetrievalService retriever = new ChunkRetrievalService(vectorStore, new RetrievalOptions(10, 0.0));
+        KeywordRetriever noKeyword = (query, topK, speakerScopes, speakers) -> List.of();
         return new ChunkSearchService(
-                retriever, rerankClient, new RerankOptions(30, 5), new RetrievalOptions(10, 0.0));
+                retriever, noKeyword, rerankClient, new RerankOptions(30, 5), new RetrievalOptions(10, 0.0));
     }
 
     private static ChatGenerationService generationService(ChunkSearchService searchService, ChatModel chatModel) {

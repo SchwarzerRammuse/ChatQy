@@ -11,7 +11,7 @@ ChatQy/
 ├── backend/       # Spring Boot 后端（RAG、认证、管理端、评测、数据分析）
 ├── frontend/      # Vue 3 前端（chat 端 + manage 管理后台）
 ├── source/        # 上传/导入的原始群聊 Markdown（不提交 Git）
-├── sql/           # MySQL 建表脚本（V1 -> V2 -> V3 -> V4）
+├── sql/           # MySQL 建表/迁移脚本（V1 -> V2 -> V3 -> V4 -> V5）
 ├── .env.example   # 配置模板
 ├── .gitignore
 └── README.md
@@ -34,14 +34,15 @@ ChatQy/
 - [x] 群聊切片器（会话切分、token 预算、相邻切片 overlap、长消息窗口切分）
 - [x] MySQL 语料入库服务（事务内写入 `corpus_file`、`corpus_message`、`chunk`，切片记录 `message_ids` 映射；已验证可导入真实样本）
 - [x] 向量化与 Qdrant 入库（Spring AI `EmbeddingModel` + `QdrantVectorStore`，分批写入并回填 `chunk.qdrant_point_id`；已验证真实 embedding、Qdrant upsert 与相似度检索）
-- [x] 向量召回服务（Spring AI `SearchRequest` + `FilterExpressionBuilder`，支持 `topK`、相似度阈值、默认全库检索与可选 `speakers` 过滤；已验证真实 Qdrant 检索与结果映射）
-- [x] rerank 精排流水线（`ChunkSearchService`：粗召回 30 条 -> `BAAI/bge-reranker-v2-m3` 精排 -> 取 top 5；已验证真实 Qdrant + rerank API）
+- [x] 向量召回服务（Spring AI `SearchRequest` + `FilterExpressionBuilder`，支持 `topK`、相似度阈值、全库检索与按人设映射 `(corpus_id, speaker)` 范围过滤）
+- [x] 混合检索 + rerank 精排流水线（dense 向量召回 + MySQL ngram 全文关键词召回 -> RRF 融合取 30 条 -> `BAAI/bge-reranker-v2-m3` 精排 -> 最低分阈值过滤 -> 取 top 5；已验证真实 Qdrant + MySQL 全文索引 + rerank API）
 - [x] 上下文组装与 RAG 回答（`PromptContextBuilder`：去重、引用编号、上下文 token 预算；`ChatGenerationService`：Spring AI `ChatClient` 调 DeepSeek 生成带引用回答并返回 token 用量；已验证真实全链路）
 - [x] 流式输出、会话/聊天记录落库与接口
 - [x] 登录注册、会话归属隔离与 Vue 3 chat 前端
 - [x] 管理后台后端与前端：用户管理、语料上传/导出/删除、异步向量化与 HNSW 参数、运行参数 global/local 覆盖、测试评测（hit/recall/mrr）、数据分析（token 用量与会话记录）
 - [x] 全链路集成冒烟（API + 无头 Chrome UI）与三份真实群聊语料导入（共 25,697 + 13,441 + 28,341 条消息、9,952 个候选切片，向量化由管理后台按需启动）
-- [x] 统一知识库与群友映射改造：所有语料统一检索（会话不再绑定语料，评测不再绑定语料）；新增真实群友（`group_member`）与语料发言人昵称映射（`corpus_speaker_member`，按语料区分、多对一）；chat 端只能选择已映射的群友，未映射的群友仅可在「管理后台 → 群友管理」中配置；人设只影响回答口吻，不限制检索范围
+- [x] 统一知识库与群友映射改造：所有语料统一检索（会话不再绑定语料，评测不再绑定语料）；新增真实群友（`group_member`）与语料发言人昵称映射（`corpus_speaker_member`，按语料区分、多对一）；chat 端只能选择已映射的群友，未映射的群友仅可在「管理后台 → 群友管理」中配置
+- [x] 人设范围隔离 + 混合检索 + rerank 最低分阈值：带人设会话只检索该群友映射的 `(corpus_id, speaker)` 切片（通用会话仍全库）；dense + MySQL 关键词双路召回经 RRF 融合后进入 rerank，再丢弃低于 `rerank.min_score`（默认 0.2）的候选；修复跨语料/跨发言人串台
 
 ### 切片策略
 
@@ -73,12 +74,14 @@ mysql -u root -p < sql/V1__init_schema.sql
 mysql -u root -p < sql/V2__qdrant_point_id_uuid.sql
 mysql -u root -p < sql/V3__evaluation.sql
 mysql -u root -p < sql/V4__unified_corpus_and_members.sql
+mysql -u root -p < sql/V5__chunk_fulltext_index.sql
 ```
 
 - `V1__init_schema.sql`：用户、语料、消息、切片、会话、聊天记录、运行参数等核心表；
 - `V2__qdrant_point_id_uuid.sql`：`chunk.qdrant_point_id` 从 BIGINT 改为 CHAR(36)（旧库迁移用）；
 - `V3__evaluation.sql`：测试问题、期望切片、评测运行三张表；
 - `V4__unified_corpus_and_members.sql`：新增 `group_member`、`corpus_speaker_member` 两张表；`conversation` 去掉 `corpus_id`、新增 `persona_member_id`（人设名称快照仍在 `persona_sender`）；`evaluation_question` / `evaluation_run` 去掉 `corpus_id`。已有语料与 Qdrant 切片无需重新向量化（`corpus_id` 仍保存在 Qdrant payload 中作为来源元数据）。
+- `V5__chunk_fulltext_index.sql`：给 `chunk.text` 增加 `FULLTEXT INDEX ft_chunk_text WITH PARSER ngram`，供混合检索的关键词分支使用（MySQL 5.7 默认 `ngram_token_size=2`，中文按二元切分）；回滚可执行 `ALTER TABLE chunk DROP INDEX ft_chunk_text;`。
 
 ## Qdrant 与向量化
 
@@ -89,22 +92,24 @@ mysql -u root -p < sql/V4__unified_corpus_and_members.sql
 - 注意：Spring AI 的 Qdrant payload 转换会保留 `Integer` 数值，把 `Long` 转成字符串；需要做数值过滤的字段在 metadata 中都使用 `int`。
 - `ChunkVectorIndexService` 按 `chatqy.indexing.batch-size` 分批处理 pending 切片；单批失败会标记 `failed`，可用 `retryFailed(corpusId)` 重置并重试。
 
-## 向量召回
+## 向量召回与混合检索
 
-- `ChunkRetrievalService` 封装 Spring AI `VectorStore.similaritySearch(SearchRequest)`，默认参数在 `chatqy.retrieval`：`top-k: 10`、`similarity-threshold: 0.0`。
+- `ChunkRetrievalService` 封装 Spring AI `VectorStore.similaritySearch(SearchRequest)`，默认参数在 `chatqy.retrieval`：`top-k: 10`、`similarity-threshold: 0.0`、`keyword-top-k: 30`、`rrf-k: 60`。
 - `SearchRequest.query` 会由 Spring AI 调用 `EmbeddingModel` 向量化；`topK` 和 `similarityThreshold` 会传给 Qdrant，阈值按余弦相似度（越高越相近）生效，因为 `QdrantVectorStore` 把 `similarityThreshold` 直接设置为 Qdrant 的 `scoreThreshold`。
-- 过滤条件用 `FilterExpressionBuilder` 构造：默认不传过滤条件，在整个知识库（所有语料）中召回；只有在调用方显式传入 `speakers` 时才追加 `speakers IN (...)` 过滤（`metadata` 中 `corpus_id`、`chunk_index`、`token_count` 等为 `int`，与 Qdrant 数值过滤匹配）。`corpus_id` 保留在 payload 中仅用于引用来源与语料删除，不再作为检索过滤条件。
-- 返回 `RetrievedChunk`：`pointId`、`chunkId`、`corpusId`、`chunkIndex`、正文、`tokenCount`、`speakers`、开始/结束时间、`score`（Qdrant 返回的余弦相似度）。上层后续再做 rerank、token 预算、引用和 LLM 生成。
-- 单测覆盖默认全库参数（无过滤表达式）、显式参数、speaker 过滤表达式、空结果、异常包装和参数校验。
+- 通用会话（`persona_member_id` 为空）不附加过滤条件，在整个知识库（所有语料）中召回；带人设会话由 `ConversationChatService` 通过 `MemberLookup.findSpeakerScopes(memberId)` 取出该群友的 `(corpus_id, speaker)` 映射，构造 `OR(AND(corpus_id=?, speakers IN [speaker]))` 过滤表达式，只召回该群友映射的语料与发言人切片。人设映射为空时返回空结果，**不会回退全库**。
+- 关键词分支由 `KeywordChunkRetrievalService` 实现：用 MySQL `MATCH(ch.text) AGAINST(? IN NATURAL LANGUAGE MODE)` 查询已入 Qdrant 的切片（`embedding_status='indexed'`），带人设会话同样按 `(corpus_id, speaker)` 用 `corpus_id` + `JSON_CONTAINS(speakers, ...)` 过滤，取 `keyword-top-k` 条。
+- 两路候选在 `ChunkSearchService` 中按 RRF 融合：`score = Σ 1/(rrf-k + rank)`（rank 从 1 开始），同一 `chunkId` 只保留一条（优先 dense 分支的切片对象），按融合分降序取前 `candidateTopK`（默认 30）条进入 rerank。关键词分支失败时降级为仅向量召回并打 WARN，不阻塞回答。
+- 返回 `RetrievedChunk`：`pointId`、`chunkId`、`corpusId`、`chunkIndex`、正文、`tokenCount`、`speakers`、开始/结束时间、`score`（第一阶段召回分：dense 为 Qdrant 余弦相似度，关键词-only 候选为 MySQL 相关度分）。上层再做 rerank、最低分过滤、token 预算、引用和 LLM 生成。
+- 单测覆盖默认全库参数、显式参数、旧 `speakers` 过滤、人设范围 OR/AND 过滤表达式、空范围短路、空结果、异常包装、参数校验、RRF 融合、关键词失败降级等。
 
 ## rerank 与检索流水线
 
 - Spring AI 2.1 没有内置 rerank 抽象，因此用 Spring `RestClient` 调用硅基流动 `POST {base-url}/rerank`，默认模型 `BAAI/bge-reranker-v2-m3`；`RERANK_API_KEY` 未配置时复用 `EMBEDDING_API_KEY`。
 - `SiliconFlowRerankClient` 只把候选切片正文、问题和 `top_n` 发给 rerank API，解析 `results[].index` 与 `relevance_score`，按分数降序返回 `RerankItem`，并校验下标越界、重复 index 和异常 HTTP 状态。
-- `ChunkSearchService` 串起两阶段检索：`ChunkRetrievalService` 先用向量粗召回 `candidate-top-k`（默认 30）条，再把候选交给 `RerankClient` 精排，最后取 `top-n`（默认 5）条，返回 `RerankedChunk`（保留向量分数 `chunk.score()`、原向量排名 `vectorRank`、rerank 分数与 `rerankRank`，方便评测和引用）。
-- 向量召回少而好的候选是 rerank 的前提：全库 rerank 成本过高，rerank 只对少量粗召回候选逐条计算问题与切片的相关性。rerank 失败时当前直接抛 `RerankException`，由上层决定报错还是降级。
-- 配置在 `application.yml` 的 `chatqy.rerank` 下：`candidate-top-k: 30`、`top-n: 5`、`connect-timeout-ms: 5000`、`read-timeout-ms: 30000`。
-- 单测覆盖真实 HTTP 客户端请求/响应、排序、截断、空候选跳过、异常传播与参数校验；真实冒烟验证了 Qdrant 粗召回 + rerank API 的完整流水线。
+- `ChunkSearchService` 串起混合检索流水线：`ChunkRetrievalService` 向量召回 `candidate-top-k`（默认 30）条 + `KeywordChunkRetrievalService` 关键词召回 `keyword-top-k`（默认 30）条 -> RRF 融合取前 `candidate-top-k` 条 -> 交给 `RerankClient` 精排 -> 过滤掉 `relevance_score < rerank.min_score`（默认 0.2）的候选 -> 最多取 `top-n`（默认 5）条，返回 `RerankedChunk`（保留第一阶段召回分 `chunk.score()`、融合后的粗召回排名 `vectorRank`、rerank 分数与 `rerankRank`，方便评测和引用）。
+- 向量召回少而好的候选是 rerank 的前提：全库 rerank 成本过高，rerank 只对少量粗召回候选逐条计算问题与切片的相关性。rerank 失败时当前直接抛 `RerankException`，由上层决定报错还是降级；关键词召回失败时降级为仅向量召回。
+- 配置在 `application.yml` 的 `chatqy.rerank` 下：`candidate-top-k: 30`、`top-n: 5`、`min-score: 0.2`、`connect-timeout-ms: 5000`、`read-timeout-ms: 30000`。
+- 单测覆盖真实 HTTP 客户端请求/响应、排序、截断、空候选跳过、异常传播、RRF 融合、最低分过滤与参数校验；真实冒烟验证了 Qdrant 粗召回 + MySQL 关键词召回 + rerank API 的完整流水线。
 
 ## 上下文组装与回答生成
 
@@ -112,7 +117,7 @@ mysql -u root -p < sql/V4__unified_corpus_and_members.sql
   - 同一 `chunkId` 或相同正文只保留一次；正文为空跳过；
   - 最多 `chatqy.context.max-chunks`（默认 5）片，并受 `chatqy.context.max-tokens`（默认 2000）token 预算限制，放不下的切片跳过；
   - 只有最终进入上下文的切片才获得引用编号 `[1]`、`[2]`...，同时生成 `Citation` 列表（切片正文、发言人、起止时间、vector/rerank 分数），供前端引用展开。
-- `ChatGenerationService` 串起核心 RAG 链路：`ChunkSearchService`（向量粗召回 + rerank）-> `PromptContextBuilder` -> Spring AI `ChatClient`（DeepSeek `deepseek-chat`）。
+- `ChatGenerationService` 串起核心 RAG 链路：`ChunkSearchService`（混合召回 + rerank + 最低分过滤）-> `PromptContextBuilder` -> Spring AI `ChatClient`（DeepSeek `deepseek-chat`）。
 - 系统 prompt 约束只依据参考资料回答、不要编造、按 `[编号]` 标注引用、资料不足时明确说明无法确定；上下文为空时直接返回兜底文案，不调用大模型。
 - 返回 `ChatAnswer`：回答文本、`citations`、`TokenUsage`（prompt/completion/total）、模型名、耗时、`answered` 标记。没有命中上下文时 `answered=false`、token 用量为 0。
 - 配置在 `application.yml` 的 `chatqy.context` 下：`max-tokens: 2000`、`max-chunks: 5`。
@@ -167,9 +172,9 @@ mysql -u root -p < sql/V4__unified_corpus_and_members.sql
 运行参数与配额：
 
 - config 默认值来自 `application.yml`，`runtime_config` 表可存 `global` 与 `conversation` 两级覆盖，读取优先级为 `conversation > global > yml 默认值`，修改后新请求立即生效（`RuntimeConfigService`）。
-- 可配置 key：`rerank.candidate_top_k`、`retrieval.similarity_threshold`、`rerank.top_n`、`context.max_tokens`、`context.max_chunks`、`quota.user_max_tokens`、`quota.conversation_max_tokens`（后两个为 0 表示不限制）。
+- 可配置 key：`rerank.candidate_top_k`、`retrieval.similarity_threshold`、`rerank.top_n`、`rerank.min_score`、`context.max_tokens`、`context.max_chunks`、`quota.user_max_tokens`、`quota.conversation_max_tokens`（后两个为 0 表示不限制；`rerank.min_score` 默认 0.2，设为 0 表示关闭最低分过滤）。
 - 问答前按有效参数检查 token 配额，超限返回 `429 TOKEN_QUOTA_EXCEEDED` 且不写入用户消息。
-- 会话可绑定 `persona_member_id`（真实群友）与 `persona_sender`（创建时名称快照），生成时在系统提示中追加“模拟该群友第一人称口吻、仍只依据聊天记录、不得编造”；人设只影响回答口吻，不改变全库检索范围。
+- 会话可绑定 `persona_member_id`（真实群友）与 `persona_sender`（创建时名称快照），生成时既在系统提示中追加“模拟该群友第一人称口吻、仍只依据聊天记录、不得编造”，又把检索范围限定到该群友映射的 `(corpus_id, speaker)` 组合；通用会话不限定范围。人设映射为空时返回空检索结果（兜底回答），不回退全库。
 - 群友与映射：`group_member` 存真实群友（名称唯一），`corpus_speaker_member` 以 `(corpus_id, speaker)` 为主键、映射到 `member_id`（按语料区分，避免不同群同名昵称混淆；一个群友可映射多个语料中的多个昵称，一个昵称只对应一个群友）。未映射的发言人昵称不能选为人设；chat 端只展示已至少有一条映射的群友。
 - 引用可见性（按角色控制）：普通用户的同步回答、SSE 流式 `delta`/`done` 以及历史消息接口都不返回 `citations`（命中的切片原文、发言人、时间、语料 ID、检索分数），并去掉回答正文中的 `[1]`、`[2]` 引用标记（流式输出会跨 delta 缓冲过滤拆分标记）；前端普通用户也不显示引用 chip、引用展开面板和“点开引用核对原文”的提示。管理员仍有完整引用和标记，方便核对；数据库照常保存完整引用，管理端“数据分析”可查看原始回答与引用数量。
 
@@ -180,7 +185,7 @@ mysql -u root -p < sql/V4__unified_corpus_and_members.sql
 - 语料：`GET/POST /api/manage/corpora`（POST 为 multipart `file` 上传 Markdown，保存到 `chatqy.storage.source-dir` 默认 `../source` 并导入切片）、`GET /api/manage/corpora/{id}/export`（下载原文件）、`DELETE /api/manage/corpora/{id}`（先删 Qdrant 向量点，再删 MySQL 数据与源文件；语料删除会级联删除其消息、切片与发言人映射，但不会删除已有会话）。
 - 向量：`GET .../vector/corpora/{id}/chunks`（分页/状态/关键词过滤）、`GET .../chunk-stats`、`POST .../index?retryFailed=false|true`（后台单线程异步向量化）、`GET .../index/status`、`GET/PUT /api/manage/vector/settings`（HNSW 的 m / ef_construct / ef_search；m、ef_construct 同步更新 Qdrant 集合配置，ef_search 目前仅持久化，受 Spring AI QdrantVectorStore 未暴露查询级参数限制）。
 - 参数：`GET /api/manage/configs`、`PUT /api/manage/configs/global`、`PUT/DELETE /api/manage/configs/conversations/{id}`（body 为 `{values: {key: "value"}}`）。
-- 评测：`GET/POST/PUT/DELETE /api/manage/evaluation/questions...`（问题与期望切片不再绑定语料）、`POST /api/manage/evaluation/questions/{id}/run`、`POST /api/manage/evaluation/run`（body 可为 `{}` 或 `{questionIds: [...]}`）、`GET /api/manage/evaluation/latest`；在全部语料范围内按 `candidateTopK` 向量粗召回 + rerank 精排计算 hit@k / recall@k / mrr@k（k = 1, 3, 5），并保存参数与检索排名快照。
+- 评测：`GET/POST/PUT/DELETE /api/manage/evaluation/questions...`（问题与期望切片不再绑定语料）、`POST /api/manage/evaluation/questions/{id}/run`、`POST /api/manage/evaluation/run`（body 可为 `{}` 或 `{questionIds: [...]}`）、`GET /api/manage/evaluation/latest`；在全部语料范围内按 `candidateTopK` 混合召回（dense + 关键词 + RRF）+ rerank 精排 + `rerank.min_score` 过滤计算 hit@k / recall@k / mrr@k（k = 1, 3, 5），并保存参数与检索排名快照。
 - 分析：`GET /api/manage/analytics/overview`、`tokens/by-day|by-user|by-model`、`conversations`、`conversations/{id}/messages`。
 - 统一错误体为 `{"code":"...","message":"..."}`，包括 `400 VALIDATION_ERROR/BAD_REQUEST/CORPUS_IMPORT_ERROR`、`401/403`、`404`、`413`、`429 TOKEN_QUOTA_EXCEEDED`、`502 QDRANT_ADMIN_ERROR/UPSTREAM_ERROR`、`500 INTERNAL_ERROR`。
 
@@ -238,4 +243,4 @@ $env:JAVA_HOME = 'C:\Users\laiju\tools\jdk25\jdk-25.0.2'
 - 管理后台上下文：
   - 结构：用户管理（admin/normal 写死权限）、语料管理、群友管理、向量管理、参数管理、测试评测、数据分析。
   - 环境变量/配置项见 `.env.example` 与 `application.yml`（`CHATQY_TOKEN_SECRET`、`CHATQY_ADMIN_USERNAME`、`CHATQY_ADMIN_PASSWORD`、`CHATQY_SOURCE_DIR`、`QDRANT_HTTP_PORT`）。
-- 后端测试：`mvn.cmd test` 共 108 个单元测试全部通过（覆盖解析切片、向量索引/召回、rerank、上下文与生成、流式会话、认证与 token、管理端权限、运行参数、群友映射、评测指标、普通用户引用脱敏等）。
+- 后端测试：`mvn.cmd test` 共 114 个单元测试全部通过（覆盖解析切片、向量/关键词混合召回、人设范围过滤、RRF 融合、rerank 与最低分阈值、上下文与生成、流式会话、认证与 token、管理端权限、运行参数、群友映射、评测指标、普通用户引用脱敏等）。

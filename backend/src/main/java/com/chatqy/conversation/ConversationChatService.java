@@ -13,6 +13,7 @@ import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.ChatStreamEvent;
 import com.chatqy.member.GroupMember;
 import com.chatqy.member.MemberLookup;
+import com.chatqy.retrieval.SpeakerScope;
 import com.chatqy.runtime.EffectiveParams;
 import com.chatqy.runtime.RuntimeParamProvider;
 
@@ -152,6 +153,7 @@ public class ConversationChatService {
 
         ChatAnswer answer = answerGenerator.answer(
                 conversation.personaSender(),
+                resolveSpeakerScopes(conversation),
                 trimmedQuestion,
                 params.toGenerationParams());
         long assistantMessageId = persistAssistantMessage(conversation.id(), answer);
@@ -169,11 +171,23 @@ public class ConversationChatService {
         return answerGenerator
                 .stream(
                         conversation.personaSender(),
+                        resolveSpeakerScopes(conversation),
                         trimmedQuestion,
                         params.toGenerationParams())
                 // 流结束时要执行 JDBC 写库，切到 boundedElastic，避免占用 Reactor/NIO 线程
                 .publishOn(Schedulers.boundedElastic())
                 .map(event -> mapStreamEvent(conversation.id(), userMessageId, event));
+    }
+
+    /**
+     * 通用会话返回 null（全库检索）；带人设会话返回该群友映射的 (corpus_id, speaker) 列表，
+     * 即使列表为空也不能回退全库，避免串台。
+     */
+    private List<SpeakerScope> resolveSpeakerScopes(ConversationRecord conversation) {
+        if (conversation.personaMemberId() == null) {
+            return null;
+        }
+        return memberLookup.findSpeakerScopes(conversation.personaMemberId());
     }
 
     private void checkQuota(ConversationRecord conversation, EffectiveParams params) {

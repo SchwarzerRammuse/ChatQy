@@ -13,6 +13,7 @@ import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 import com.chatqy.manage.ManageResourceNotFoundException;
+import com.chatqy.retrieval.SpeakerScope;
 
 class MemberServiceTest {
 
@@ -82,6 +83,11 @@ class MemberServiceTest {
         assertThat(service.findSelectableMember(zhang.id())).isPresent();
         assertThat(service.findSelectableMember(liId)).isEmpty();
         assertThat(service.findSelectableMember(999L)).isEmpty();
+        assertThat(service.findSpeakerScopes(zhang.id())).containsExactlyInAnyOrder(
+                new SpeakerScope(1L, "老张"),
+                new SpeakerScope(1L, "张哥"),
+                new SpeakerScope(2L, "老张"));
+        assertThat(service.findSpeakerScopes(liId)).isEmpty();
 
         List<MemberSpeakerRow> rows = service.listSpeakerRows(1L);
         assertThat(rows).hasSize(3);
@@ -170,6 +176,16 @@ class MemberServiceTest {
                         memberName));
             }
             return rows;
+        }
+
+        @Override
+        public List<SpeakerScope> listSpeakerScopes(long memberId) {
+            return mappings.entrySet().stream()
+                    .filter(entry -> entry.getValue() == memberId)
+                    .map(entry -> new SpeakerScope(entry.getKey().corpusId(), entry.getKey().speaker()))
+                    .sorted(java.util.Comparator.comparingLong(SpeakerScope::corpusId)
+                            .thenComparing(SpeakerScope::speaker))
+                    .toList();
         }
 
         @Override

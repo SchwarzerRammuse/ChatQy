@@ -31,7 +31,8 @@ public class RerankConfig {
     @Bean
     public RerankOptions rerankOptions(
             @Value("${chatqy.rerank.candidate-top-k:30}") int candidateTopK,
-            @Value("${chatqy.rerank.top-n:5}") int topN) {
-        return new RerankOptions(candidateTopK, topN);
+            @Value("${chatqy.rerank.top-n:5}") int topN,
+            @Value("${chatqy.rerank.min-score:0.2}") double minScore) {
+        return new RerankOptions(candidateTopK, topN, minScore);
     }
 }

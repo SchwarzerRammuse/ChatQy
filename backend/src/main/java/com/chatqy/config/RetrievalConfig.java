@@ -13,7 +13,9 @@ public class RetrievalConfig {
     @Bean
     public RetrievalOptions retrievalOptions(
             @Value("${chatqy.retrieval.top-k:10}") int topK,
-            @Value("${chatqy.retrieval.similarity-threshold:0.0}") double similarityThreshold) {
-        return new RetrievalOptions(topK, similarityThreshold);
+            @Value("${chatqy.retrieval.similarity-threshold:0.0}") double similarityThreshold,
+            @Value("${chatqy.retrieval.keyword-top-k:30}") int keywordTopK,
+            @Value("${chatqy.retrieval.rrf-k:60}") int rrfK) {
+        return new RetrievalOptions(topK, similarityThreshold, keywordTopK, rrfK);
     }
 }
