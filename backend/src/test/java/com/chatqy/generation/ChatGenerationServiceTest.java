@@ -24,10 +24,12 @@ import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.Filter;
 
 import com.chatqy.importer.chunk.TokenCounter;
+import com.chatqy.memory.MemoryOptions;
 import com.chatqy.retrieval.ChunkRetrievalService;
 import com.chatqy.retrieval.ChunkSearchService;
 import com.chatqy.retrieval.KeywordRetriever;
 import com.chatqy.retrieval.RetrievalOptions;
+import com.chatqy.retrieval.SpeakerScope;
 import com.chatqy.rerank.RerankClient;
 import com.chatqy.rerank.RerankItem;
 import com.chatqy.rerank.RerankOptions;
@@ -77,7 +79,75 @@ class ChatGenerationServiceTest {
                 .contains("[1] 2025-05-01 15:00~2025-05-01 15:05 | 发言人：张三、李四")
                 .contains("张三：周末大家去人民公园喝茶吧")
                 .contains("【问题】")
-                .contains("周末去哪喝茶？");
+                .contains("周末去哪喝茶？")
+                .doesNotContain("【最近对话】");
+    }
+
+    @Test
+    void shouldIncludeRecentHistoryAndStripOldCitationMarkersInPrompt() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(singleDocument());
+        FakeRerankClient rerankClient = new FakeRerankClient(List.of(new RerankItem(0, 0.95)));
+        ChunkSearchService searchService = searchService(vectorStore, rerankClient);
+        FakeChatModel chatModel = new FakeChatModel();
+        chatModel.response = response("好，那接着聊人民公园 [1]。", 150, 30, 180);
+        ChatGenerationService service = generationService(searchService, chatModel);
+
+        ChatAnswer answer = service.answer(
+                "张三",
+                List.of(new SpeakerScope(7L, "张三")),
+                "那你接着说说看？",
+                new GenerationParams(10, 0.0, 3, 0.2, 1000, 5),
+                List.of(
+                        new ChatHistoryMessage("user", "刚才在聊哪个地方？"),
+                        new ChatHistoryMessage("assistant", "刚才在聊人民公园喝茶 [1]。")));
+
+        assertThat(answer.answered()).isTrue();
+        String userText = chatModel.lastPrompt.getUserMessage().getText();
+        assertThat(userText)
+                .contains("【最近对话】")
+                .contains("用户：刚才在聊哪个地方？")
+                .contains("助手：刚才在聊人民公园喝茶")
+                .doesNotContain("人民公园喝茶 [1]")
+                .contains("【参考资料】")
+                .contains("【问题】")
+                .contains("那你接着说说看？");
+        assertThat(chatModel.lastPrompt.getSystemMessage().getText())
+                .contains("【最近对话】");
+    }
+
+    @Test
+    void shouldTrimHistoryToConfiguredRecentTurns() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(singleDocument());
+        ChunkSearchService searchService = searchService(
+                vectorStore, new FakeRerankClient(List.of(new RerankItem(0, 0.9))));
+        FakeChatModel chatModel = new FakeChatModel();
+        chatModel.response = response("回答 [1]。", 80, 10, 90);
+        LengthTokenCounter tokenCounter = new LengthTokenCounter();
+        PromptContextBuilder contextBuilder = new PromptContextBuilder(
+                tokenCounter, new ContextOptions(1000, 5));
+        ChatGenerationService service = new ChatGenerationService(
+                searchService, contextBuilder, ChatClient.create(chatModel), tokenCounter,
+                new MemoryOptions(1, 2000));
+
+        service.answer(
+                "张三",
+                List.of(new SpeakerScope(7L, "张三")),
+                "第三轮问题",
+                new GenerationParams(10, 0.0, 3, 0.2, 1000, 5),
+                List.of(
+                        new ChatHistoryMessage("user", "第一轮问题"),
+                        new ChatHistoryMessage("assistant", "第一轮回答"),
+                        new ChatHistoryMessage("user", "第二轮问题"),
+                        new ChatHistoryMessage("assistant", "第二轮回答")));
+
+        String userText = chatModel.lastPrompt.getUserMessage().getText();
+        assertThat(userText)
+                .contains("用户：第二轮问题")
+                .contains("助手：第二轮回答")
+                .doesNotContain("第一轮问题")
+                .doesNotContain("第一轮回答");
     }
 
     @Test

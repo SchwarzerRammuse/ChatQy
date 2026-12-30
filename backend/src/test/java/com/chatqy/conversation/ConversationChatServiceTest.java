@@ -14,11 +14,13 @@ import org.junit.jupiter.api.Test;
 
 import com.chatqy.generation.AnswerGenerator;
 import com.chatqy.generation.ChatAnswer;
+import com.chatqy.generation.ChatHistoryMessage;
 import com.chatqy.generation.ChatStreamEvent;
 import com.chatqy.generation.Citation;
 import com.chatqy.generation.TokenUsage;
 import com.chatqy.member.GroupMember;
 import com.chatqy.member.MemberLookup;
+import com.chatqy.memory.MemoryOptions;
 import com.chatqy.retrieval.SpeakerScope;
 
 import reactor.core.publisher.Flux;
@@ -218,6 +220,7 @@ class ConversationChatServiceTest {
         assertThat(exchange.answer()).isEqualTo(SAMPLE_ANSWER);
         assertThat(generator.lastPersona).isEqualTo("张三");
         assertThat(generator.lastScopes).containsExactly(new SpeakerScope(7L, "张三"));
+        assertThat(generator.lastHistory).isEmpty();
         assertThat(generator.lastParams.candidateTopK()).isEqualTo(12);
         assertThat(generator.lastParams.similarityThreshold()).isEqualTo(0.25);
         assertThat(generator.lastParams.rerankTopN()).isEqualTo(3);
@@ -238,6 +241,32 @@ class ConversationChatServiceTest {
                 .isInstanceOf(TokenQuotaExceededException.class)
                 .hasMessageContaining("用户累计 token");
         assertThat(repository.listMessages(conversationId)).hasSize(2);
+    }
+
+    @Test
+    void shouldPassRecentHistoryBeforeCurrentQuestionAndLimitTurns() {
+        InMemoryConversationRepository repository = new InMemoryConversationRepository();
+        long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
+        FakeAnswerGenerator generator = new FakeAnswerGenerator(SAMPLE_ANSWER);
+        ConversationChatService service = new ConversationChatService(
+                repository, generator, id -> com.chatqy.runtime.EffectiveParams.defaults(),
+                memberLookup(), new MemoryOptions(1, 1200));
+
+        service.ask(conversationId, "第一问");
+        assertThat(generator.lastHistory).isEmpty();
+
+        service.ask(conversationId, "第二问");
+        assertThat(generator.lastHistory).hasSize(2);
+        assertThat(generator.lastHistory.get(0).role()).isEqualTo("user");
+        assertThat(generator.lastHistory.get(0).content()).isEqualTo("第一问");
+        assertThat(generator.lastHistory.get(1).role()).isEqualTo("assistant");
+        assertThat(generator.lastHistory.get(1).content()).isEqualTo(SAMPLE_ANSWER.answer());
+        assertThat(generator.lastHistory).noneMatch(m -> m.content().equals("第二问"));
+
+        service.ask(conversationId, "第三问");
+        assertThat(generator.lastHistory).hasSize(2);
+        assertThat(generator.lastHistory.get(0).content()).isEqualTo("第二问");
+        assertThat(generator.lastHistory.get(1).role()).isEqualTo("assistant");
     }
 
     @Test
@@ -265,6 +294,7 @@ class ConversationChatServiceTest {
         String lastQuestion;
         String lastPersona;
         List<SpeakerScope> lastScopes;
+        List<ChatHistoryMessage> lastHistory = List.of();
         com.chatqy.generation.GenerationParams lastParams;
         List<ChatStreamEvent> streamEvents = List.of();
         RuntimeException streamFailure;
@@ -300,6 +330,17 @@ class ConversationChatServiceTest {
         }
 
         @Override
+        public ChatAnswer answer(
+                String personaSender,
+                List<SpeakerScope> speakerScopes,
+                String question,
+                com.chatqy.generation.GenerationParams params,
+                List<ChatHistoryMessage> history) {
+            lastHistory = history == null ? List.of() : List.copyOf(history);
+            return answer(personaSender, speakerScopes, question, params);
+        }
+
+        @Override
         public Flux<ChatStreamEvent> stream(String question) {
             lastQuestion = question;
             if (streamFailure != null) {
@@ -326,6 +367,17 @@ class ConversationChatServiceTest {
                 com.chatqy.generation.GenerationParams params) {
             lastScopes = speakerScopes;
             return stream(personaSender, question, params);
+        }
+
+        @Override
+        public Flux<ChatStreamEvent> stream(
+                String personaSender,
+                List<SpeakerScope> speakerScopes,
+                String question,
+                com.chatqy.generation.GenerationParams params,
+                List<ChatHistoryMessage> history) {
+            lastHistory = history == null ? List.of() : List.copyOf(history);
+            return stream(personaSender, speakerScopes, question, params);
         }
     }
 

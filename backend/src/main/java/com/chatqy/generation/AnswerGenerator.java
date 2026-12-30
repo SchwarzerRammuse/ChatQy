@@ -27,6 +27,16 @@ public interface AnswerGenerator {
         return answer(personaSender, question, params);
     }
 
+    /** 带短期记忆的回答；默认实现退回不带历史的 4 参版本，方便旧测试替身兼容。 */
+    default ChatAnswer answer(
+            String personaSender,
+            List<SpeakerScope> speakerScopes,
+            String question,
+            GenerationParams params,
+            List<ChatHistoryMessage> history) {
+        return answer(personaSender, speakerScopes, question, params);
+    }
+
     Flux<ChatStreamEvent> stream(String question);
 
     default Flux<ChatStreamEvent> stream(String personaSender, String question, GenerationParams params) {
@@ -39,5 +49,14 @@ public interface AnswerGenerator {
             String question,
             GenerationParams params) {
         return stream(personaSender, question, params);
+    }
+
+    default Flux<ChatStreamEvent> stream(
+            String personaSender,
+            List<SpeakerScope> speakerScopes,
+            String question,
+            GenerationParams params,
+            List<ChatHistoryMessage> history) {
+        return stream(personaSender, speakerScopes, question, params);
     }
 }

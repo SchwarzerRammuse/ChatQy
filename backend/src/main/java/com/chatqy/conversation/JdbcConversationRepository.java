@@ -6,6 +6,8 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -58,6 +60,13 @@ public class JdbcConversationRepository implements ConversationRepository {
                    prompt_tokens, completion_tokens, total_tokens, model, latency_ms, created_at
             FROM chat_message WHERE conversation_id = ?
             ORDER BY id
+            """;
+
+    private static final String SELECT_RECENT_MESSAGES_SQL = """
+            SELECT id, conversation_id, role, content, citations,
+                   prompt_tokens, completion_tokens, total_tokens, model, latency_ms, created_at
+            FROM chat_message WHERE conversation_id = ?
+            ORDER BY id DESC LIMIT ?
             """;
 
     private final JdbcTemplate jdbcTemplate;
@@ -192,6 +201,20 @@ public class JdbcConversationRepository implements ConversationRepository {
                 SELECT_MESSAGES_SQL,
                 (rs, rowNum) -> mapMessage(rs),
                 conversationId);
+    }
+
+    @Override
+    public List<ChatMessageRecord> listRecentMessages(long conversationId, int limit) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit 必须大于 0");
+        }
+        List<ChatMessageRecord> rows = new ArrayList<>(jdbcTemplate.query(
+                SELECT_RECENT_MESSAGES_SQL,
+                (rs, rowNum) -> mapMessage(rs),
+                conversationId,
+                limit));
+        Collections.reverse(rows);
+        return List.copyOf(rows);
     }
 
     private static ConversationRecord mapConversation(ResultSet rs) throws SQLException {

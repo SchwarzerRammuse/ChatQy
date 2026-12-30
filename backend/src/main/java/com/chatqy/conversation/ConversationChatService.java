@@ -10,9 +10,11 @@ import org.springframework.stereotype.Service;
 
 import com.chatqy.generation.AnswerGenerator;
 import com.chatqy.generation.ChatAnswer;
+import com.chatqy.generation.ChatHistoryMessage;
 import com.chatqy.generation.ChatStreamEvent;
 import com.chatqy.member.GroupMember;
 import com.chatqy.member.MemberLookup;
+import com.chatqy.memory.MemoryOptions;
 import com.chatqy.retrieval.SpeakerScope;
 import com.chatqy.runtime.EffectiveParams;
 import com.chatqy.runtime.RuntimeParamProvider;
@@ -38,17 +40,29 @@ public class ConversationChatService {
     private final AnswerGenerator answerGenerator;
     private final RuntimeParamProvider runtimeParams;
     private final MemberLookup memberLookup;
+    private final MemoryOptions memoryOptions;
 
     @Autowired
     public ConversationChatService(
             ConversationRepository repository,
             AnswerGenerator answerGenerator,
             RuntimeParamProvider runtimeParams,
-            MemberLookup memberLookup) {
+            MemberLookup memberLookup,
+            MemoryOptions memoryOptions) {
         this.repository = Objects.requireNonNull(repository, "repository 不能为空");
         this.answerGenerator = Objects.requireNonNull(answerGenerator, "answerGenerator 不能为空");
         this.runtimeParams = Objects.requireNonNull(runtimeParams, "runtimeParams 不能为空");
         this.memberLookup = Objects.requireNonNull(memberLookup, "memberLookup 不能为空");
+        this.memoryOptions = Objects.requireNonNull(memoryOptions, "memoryOptions 不能为空");
+    }
+
+    /** 兼容旧测试/调用：使用默认短期记忆参数。 */
+    public ConversationChatService(
+            ConversationRepository repository,
+            AnswerGenerator answerGenerator,
+            RuntimeParamProvider runtimeParams,
+            MemberLookup memberLookup) {
+        this(repository, answerGenerator, runtimeParams, memberLookup, MemoryOptions.defaults());
     }
 
     public long createConversation(long userId, Long personaMemberId, String title) {
@@ -149,13 +163,15 @@ public class ConversationChatService {
         String trimmedQuestion = validateQuestion(rawQuestion);
         EffectiveParams params = runtimeParams.resolve(conversation.id());
         checkQuota(conversation, params);
+        List<ChatHistoryMessage> history = loadRecentHistory(conversation);
         long userMessageId = persistUserMessage(conversation, trimmedQuestion);
 
         ChatAnswer answer = answerGenerator.answer(
                 conversation.personaSender(),
                 resolveSpeakerScopes(conversation),
                 trimmedQuestion,
-                params.toGenerationParams());
+                params.toGenerationParams(),
+                history);
         long assistantMessageId = persistAssistantMessage(conversation.id(), answer);
         log.info("会话 {} 问答落库：userMessageId={}，assistantMessageId={}",
                 conversation.id(), userMessageId, assistantMessageId);
@@ -166,6 +182,7 @@ public class ConversationChatService {
         String trimmedQuestion = validateQuestion(rawQuestion);
         EffectiveParams params = runtimeParams.resolve(conversation.id());
         checkQuota(conversation, params);
+        List<ChatHistoryMessage> history = loadRecentHistory(conversation);
         long userMessageId = persistUserMessage(conversation, trimmedQuestion);
 
         return answerGenerator
@@ -173,10 +190,29 @@ public class ConversationChatService {
                         conversation.personaSender(),
                         resolveSpeakerScopes(conversation),
                         trimmedQuestion,
-                        params.toGenerationParams())
+                        params.toGenerationParams(),
+                        history)
                 // 流结束时要执行 JDBC 写库，切到 boundedElastic，避免占用 Reactor/NIO 线程
                 .publishOn(Schedulers.boundedElastic())
                 .map(event -> mapStreamEvent(conversation.id(), userMessageId, event));
+    }
+
+    /**
+     * 读取当前问题落库之前的最近历史消息（最多 maxTurns 轮 = maxTurns*2 条），按时间正序。
+     * 只带 role=user/assistant 且正文非空的消息；当前问题本身不放进历史。
+     */
+    private List<ChatHistoryMessage> loadRecentHistory(ConversationRecord conversation) {
+        int limit = memoryOptions.maxTurns() * 2;
+        List<ChatMessageRecord> recent = repository.listRecentMessages(conversation.id(), limit);
+        if (recent == null || recent.isEmpty()) {
+            return List.of();
+        }
+        return recent.stream()
+                .filter(Objects::nonNull)
+                .filter(message -> "user".equals(message.role()) || "assistant".equals(message.role()))
+                .filter(message -> message.content() != null && !message.content().isBlank())
+                .map(message -> new ChatHistoryMessage(message.role(), message.content()))
+                .toList();
     }
 
     /**

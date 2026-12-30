@@ -86,6 +86,10 @@ chatqy:
     min-score: 0.2
     connect-timeout-ms: 5000
     read-timeout-ms: 30000
+  memory:
+    # 短期记忆：最多带入最近 N 轮（每轮 user + assistant 两条）和 token 预算
+    max-turns: 6
+    max-tokens: 1200
   context:
     max-tokens: 2000
     max-chunks: 5

@@ -40,6 +40,18 @@ public interface ConversationRepository {
 
     List<ChatMessageRecord> listMessages(long conversationId);
 
+    /** 返回最近 limit 条消息，按时间正序；默认实现便于测试替身复用。 */
+    default List<ChatMessageRecord> listRecentMessages(long conversationId, int limit) {
+        if (limit <= 0) {
+            throw new IllegalArgumentException("limit 必须大于 0");
+        }
+        List<ChatMessageRecord> all = listMessages(conversationId);
+        if (all.size() <= limit) {
+            return all;
+        }
+        return List.copyOf(all.subList(all.size() - limit, all.size()));
+    }
+
     default long sumTokensByConversation(long conversationId) {
         return 0L;
     }

@@ -43,6 +43,7 @@ ChatQy/
 - [x] 全链路集成冒烟（API + 无头 Chrome UI）与三份真实群聊语料导入（共 25,697 + 13,441 + 28,341 条消息、9,952 个候选切片，向量化由管理后台按需启动）
 - [x] 统一知识库与群友映射改造：所有语料统一检索（会话不再绑定语料，评测不再绑定语料）；新增真实群友（`group_member`）与语料发言人昵称映射（`corpus_speaker_member`，按语料区分、多对一）；chat 端只能选择已映射的群友，未映射的群友仅可在「管理后台 → 群友管理」中配置
 - [x] 人设范围隔离 + 混合检索 + rerank 最低分阈值：带人设会话只检索该群友映射的 `(corpus_id, speaker)` 切片（通用会话仍全库）；dense + MySQL 关键词双路召回经 RRF 融合后进入 rerank，再丢弃低于 `rerank.min_score`（默认 0.2）的候选；修复跨语料/跨发言人串台
+- [x] 短期记忆：会话把最近最多 6 轮 user/assistant 消息（按 `maxTokens=1200` 从新到旧裁剪）带入生成提示词，用于理解上下文和指代；历史回答里的 `[1]` 引用标记会先剔除；当前检索仍使用本轮问题（检索层问题改写待后续实现）
 
 ### 切片策略
 
@@ -119,6 +120,9 @@ mysql -u root -p < sql/V5__chunk_fulltext_index.sql
   - 只有最终进入上下文的切片才获得引用编号 `[1]`、`[2]`...，同时生成 `Citation` 列表（切片正文、发言人、起止时间、vector/rerank 分数），供前端引用展开。
 - `ChatGenerationService` 串起核心 RAG 链路：`ChunkSearchService`（混合召回 + rerank + 最低分过滤）-> `PromptContextBuilder` -> Spring AI `ChatClient`（DeepSeek `deepseek-chat`）。
 - 系统 prompt 约束只依据参考资料回答、不要编造、按 `[编号]` 标注引用、资料不足时明确说明无法确定；上下文为空时直接返回兜底文案，不调用大模型。
+- 短期记忆：`ConversationChatService` 在写入当前用户问题之前，从 `chat_message` 读取最近 `chatqy.memory.max-turns * 2` 条消息（`listRecentMessages` 按 id 倒序取再反转回时间正序），只保留正文非空的 user/assistant 消息传给 `AnswerGenerator` 的 5 参重载。`ChatGenerationService` 将其从最新往旧按 `chatqy.memory.max-turns`（默认 6 轮）与 `chatqy.memory.max-tokens`（默认 1200）裁剪，去掉助手旧回答里的 `[n]` 引用标记，格式化为 `【最近对话】\n用户：...\n助手：...` 放在 `【参考资料】` 之前；无历史时不输出该段。系统 prompt 说明最近对话只用于理解上下文和指代，事实依据仍以【参考资料】为准。
+- 配置在 `application.yml` 的 `chatqy.memory` 下：`max-turns: 6`、`max-tokens: 1200`。
+- 限制：短期记忆只影响生成提示词，不改变检索查询；像“你继续说”这类缺主语的追问，若检索层没有召回上下文，仍会走兜底。需要“检索层问题改写”把追问改写成可独立检索的查询（后续实现）。
 - 返回 `ChatAnswer`：回答文本、`citations`、`TokenUsage`（prompt/completion/total）、模型名、耗时、`answered` 标记。没有命中上下文时 `answered=false`、token 用量为 0。
 - 配置在 `application.yml` 的 `chatqy.context` 下：`max-tokens: 2000`、`max-chunks: 5`。
 - 真实冒烟验证：本地 Qdrant + bge-m3 + bge-reranker-v2-m3 + DeepSeek 全链路返回了带 `[1]` 引用的回答，并拿到真实 token 用量；无命中语料返回兜底回答且未调用大模型。
@@ -137,11 +141,11 @@ mysql -u root -p < sql/V5__chunk_fulltext_index.sql
   - `listMessages` 按 id 顺序读取聊天记录，并把 `citations` JSON 反序列化为 `Citation` 列表。
 - `ConversationChatService`：
   - `createConversation(userId, personaMemberId?, title?)` 创建会话：`personaMemberId` 为空表示通用问答；非空时必须存在且已在 `corpus_speaker_member` 中至少配置一条映射，校验通过后把群友名称写入 `persona_sender` 作为快照；
-  - `ask(conversationId, question)` 同步问答并落库，返回 `ChatExchange(conversationId, userMessageId, assistantMessageId, ChatAnswer)`；
-  - `stream(conversationId, question)` 返回 `Flux<ConversationStreamEvent>`：`Delta` 转发文本增量，`Done(ChatExchange)` 在回答完成后写入 assistant 消息并返回消息 id；
+  - `ask(conversationId, question)` 在写入本轮用户消息**之前**加载最近历史并传给 `AnswerGenerator`，同步问答落库后返回 `ChatExchange(conversationId, userMessageId, assistantMessageId, ChatAnswer)`；
+  - `stream(conversationId, question)` 同样携带最近历史，返回 `Flux<ConversationStreamEvent>`：`Delta` 转发文本增量，`Done(ChatExchange)` 在回答完成后写入 assistant 消息并返回消息 id；
   - LLM 调用不放在数据库事务里，避免长事务占用连接；如果流式调用失败，不写入 assistant 消息，已落库的 user 消息保留；
-  - 供测试替换用的 `AnswerGenerator` 接口由 `ChatGenerationService` 实现。
-- 单测覆盖同步/流式生成、引用与 usage、无上下文兜底、流式异常与空回答、usage 本地估算，以及会话创建、标题回填、同步/流式落库、流式失败不写 assistant 消息；真实冒烟（本地 MySQL + Qdrant + bge-m3 + rerank + DeepSeek）验证了流式回答持久化、引用 JSON 读写和 token 用量落库。
+  - 供测试替换用的 `AnswerGenerator` 接口由 `ChatGenerationService` 实现；新增 5 参 `answer/stream(..., history)` 默认委托旧 4 参版本以保持兼容。
+- 单测覆盖同步/流式生成、引用与 usage、无上下文兜底、流式异常与空回答、usage 本地估算、短期记忆进提示词/剔除引用标记/按轮数裁剪，以及会话创建、标题回填、同步/流式落库、流式失败不写 assistant 消息、多轮提问携带最近历史；真实冒烟（本地 MySQL + Qdrant + bge-m3 + rerank + DeepSeek）验证了多轮问答日志 `历史消息 0 / 2 / 4 条` 递增、流式回答持久化、引用 JSON 读写和 token 用量落库。
 
 ## Web API（chat 端核心接口）
 
@@ -243,4 +247,4 @@ $env:JAVA_HOME = 'C:\Users\laiju\tools\jdk25\jdk-25.0.2'
 - 管理后台上下文：
   - 结构：用户管理（admin/normal 写死权限）、语料管理、群友管理、向量管理、参数管理、测试评测、数据分析。
   - 环境变量/配置项见 `.env.example` 与 `application.yml`（`CHATQY_TOKEN_SECRET`、`CHATQY_ADMIN_USERNAME`、`CHATQY_ADMIN_PASSWORD`、`CHATQY_SOURCE_DIR`、`QDRANT_HTTP_PORT`）。
-- 后端测试：`mvn.cmd test` 共 114 个单元测试全部通过（覆盖解析切片、向量/关键词混合召回、人设范围过滤、RRF 融合、rerank 与最低分阈值、上下文与生成、流式会话、认证与 token、管理端权限、运行参数、群友映射、评测指标、普通用户引用脱敏等）。
+- 后端测试：`mvn.cmd test` 共 117 个单元测试全部通过（覆盖解析切片、向量/关键词混合召回、人设范围过滤、RRF 融合、rerank 与最低分阈值、上下文与生成、短期记忆、流式会话、认证与 token、管理端权限、运行参数、群友映射、评测指标、普通用户引用脱敏等）。
