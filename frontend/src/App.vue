@@ -389,6 +389,7 @@ onMounted(async () => {
         :streaming="isStreaming"
         :loading="loadingMessages"
         :error="chatError"
+        :show-citations="currentUser.role === 'admin'"
         @send="handleSend"
         @stop="handleStop"
         @rename="handleRenameConversation"
@@ -401,12 +402,12 @@ onMounted(async () => {
           <h1>把群聊记录变成可以对话的知识库</h1>
           <p>
             选择左侧某个会话继续聊天，或新建一个会话，挑选一个虚拟群友（或直接通用问答），
-            体验带引用、流式输出的全库群聊 RAG 问答。
+            体验流式输出的群聊 RAG 问答。
           </p>
           <div class="welcome-points">
             <div><span>01</span> 向量召回 + rerank 精排</div>
             <div><span>02</span> 人设化 Prompt 与 SSE 流式输出</div>
-            <div><span>03</span> 引用原文与检索分数可展开</div>
+            <div><span>03</span> 全库知识统一检索与会话历史保存</div>
           </div>
           <button type="button" class="primary-button large-button" @click="openNewConversation">
             新建会话，开始聊天

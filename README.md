@@ -171,6 +171,7 @@ mysql -u root -p < sql/V4__unified_corpus_and_members.sql
 - 问答前按有效参数检查 token 配额，超限返回 `429 TOKEN_QUOTA_EXCEEDED` 且不写入用户消息。
 - 会话可绑定 `persona_member_id`（真实群友）与 `persona_sender`（创建时名称快照），生成时在系统提示中追加“模拟该群友第一人称口吻、仍只依据聊天记录、不得编造”；人设只影响回答口吻，不改变全库检索范围。
 - 群友与映射：`group_member` 存真实群友（名称唯一），`corpus_speaker_member` 以 `(corpus_id, speaker)` 为主键、映射到 `member_id`（按语料区分，避免不同群同名昵称混淆；一个群友可映射多个语料中的多个昵称，一个昵称只对应一个群友）。未映射的发言人昵称不能选为人设；chat 端只展示已至少有一条映射的群友。
+- 引用可见性（按角色控制）：普通用户的同步回答、SSE 流式 `delta`/`done` 以及历史消息接口都不返回 `citations`（命中的切片原文、发言人、时间、语料 ID、检索分数），并去掉回答正文中的 `[1]`、`[2]` 引用标记（流式输出会跨 delta 缓冲过滤拆分标记）；前端普通用户也不显示引用 chip、引用展开面板和“点开引用核对原文”的提示。管理员仍有完整引用和标记，方便核对；数据库照常保存完整引用，管理端“数据分析”可查看原始回答与引用数量。
 
 管理端接口（均需 admin）：
 
@@ -237,4 +238,4 @@ $env:JAVA_HOME = 'C:\Users\laiju\tools\jdk25\jdk-25.0.2'
 - 管理后台上下文：
   - 结构：用户管理（admin/normal 写死权限）、语料管理、群友管理、向量管理、参数管理、测试评测、数据分析。
   - 环境变量/配置项见 `.env.example` 与 `application.yml`（`CHATQY_TOKEN_SECRET`、`CHATQY_ADMIN_USERNAME`、`CHATQY_ADMIN_PASSWORD`、`CHATQY_SOURCE_DIR`、`QDRANT_HTTP_PORT`）。
-- 后端测试：`mvn.cmd test` 共 104 个单元测试全部通过（覆盖解析切片、向量索引/召回、rerank、上下文与生成、流式会话、认证与 token、管理端权限、运行参数、群友映射、评测指标等）。
+- 后端测试：`mvn.cmd test` 共 108 个单元测试全部通过（覆盖解析切片、向量索引/召回、rerank、上下文与生成、流式会话、认证与 token、管理端权限、运行参数、群友映射、评测指标、普通用户引用脱敏等）。

@@ -47,6 +47,7 @@ import tools.jackson.databind.json.JsonMapper;
 class ConversationControllerTest {
 
     private static final CurrentUser USER = new CurrentUser(5L, "tester", "normal");
+    private static final CurrentUser ADMIN = new CurrentUser(7L, "boss", "admin");
     private static final CurrentUser OTHER_USER = new CurrentUser(6L, "other", "normal");
     private static final long ZHANG_SAN_MEMBER_ID = 11L;
 
@@ -147,11 +148,11 @@ class ConversationControllerTest {
 
     @Test
     void shouldAnswerSynchronouslyAndReturnMessages() throws Exception {
-        long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
+        long conversationId = repository.createConversation(7L, ZHANG_SAN_MEMBER_ID, "张三", null);
 
         mockMvc.perform(asUser(post("/api/conversations/{id}/messages", conversationId)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"question\":\"周末去哪喝茶？\"}"), USER))
+                        .content("{\"question\":\"周末去哪喝茶？\"}"), ADMIN))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.conversationId").value(conversationId))
                 .andExpect(jsonPath("$.userMessageId").value(1))
@@ -161,7 +162,7 @@ class ConversationControllerTest {
                 .andExpect(jsonPath("$.answer.usage.totalTokens").value(145))
                 .andExpect(jsonPath("$.answer.citations[0].chunkId").value(101));
 
-        mockMvc.perform(asUser(get("/api/conversations/{id}/messages", conversationId), USER))
+        mockMvc.perform(asUser(get("/api/conversations/{id}/messages", conversationId), ADMIN))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].role").value("user"))
                 .andExpect(jsonPath("$[0].content").value("周末去哪喝茶？"))
@@ -174,17 +175,67 @@ class ConversationControllerTest {
     }
 
     @Test
-    void shouldStreamDeltaDoneAndPersistMessages() throws Exception {
-        generator.streamEvents = List.of(
-                new ChatStreamEvent.Delta("周末去"),
-                new ChatStreamEvent.Delta("人民公园喝茶 [1]。"),
-                new ChatStreamEvent.Done(SAMPLE_ANSWER));
+    void shouldHideCitationsAndMarkersForNormalUserInAnswerHistoryAndStream() throws Exception {
         long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
+
+        mockMvc.perform(asUser(post("/api/conversations/{id}/messages", conversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"周末去哪喝茶？\"}"), USER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer.answer").value("周末去人民公园喝茶。"))
+                .andExpect(jsonPath("$.answer.citations").isEmpty());
+
+        mockMvc.perform(asUser(get("/api/conversations/{id}/messages", conversationId), USER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[1].role").value("assistant"))
+                .andExpect(jsonPath("$[1].content").value("周末去人民公园喝茶。"))
+                .andExpect(jsonPath("$[1].citations").isEmpty());
+
+        repository.messages.get(conversationId).clear();
+        repository.messageSeq = 0;
+        generator.streamEvents = List.of(
+                new ChatStreamEvent.Delta("周末去["),
+                new ChatStreamEvent.Delta("1]喝茶 [2"),
+                new ChatStreamEvent.Delta("]。"),
+                new ChatStreamEvent.Done(SAMPLE_ANSWER));
 
         MvcResult result = mockMvc.perform(asUser(post("/api/conversations/{id}/messages/stream", conversationId)
                         .contentType(MediaType.APPLICATION_JSON)
                         .accept(MediaType.TEXT_EVENT_STREAM)
                         .content("{\"question\":\"周末去哪喝茶？\"}"), USER))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(result)).andExpect(status().isOk());
+
+        String body = result.getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(body)
+                .contains("event:delta")
+                .contains("{\"text\":\"周末去\"}")
+                .contains("{\"text\":\"喝茶\"}")
+                .doesNotContain("[1]")
+                .doesNotContain("[2]")
+                .doesNotContain("chunkId")
+                .doesNotContain("corpusId")
+                .contains("\"citations\":[]")
+                .contains("\"answer\":\"周末去人民公园喝茶。\"");
+
+        // 数据库仍保留完整引用与带标记的原文，供管理员分析使用
+        assertThat(repository.listMessages(conversationId).get(1).citations()).hasSize(1);
+        assertThat(repository.listMessages(conversationId).get(1).content()).isEqualTo("周末去人民公园喝茶 [1]。");
+    }
+
+    @Test
+    void shouldStreamDeltaDoneAndPersistMessages() throws Exception {
+        generator.streamEvents = List.of(
+                new ChatStreamEvent.Delta("周末去"),
+                new ChatStreamEvent.Delta("人民公园喝茶 [1]。"),
+                new ChatStreamEvent.Done(SAMPLE_ANSWER));
+        long conversationId = repository.createConversation(7L, ZHANG_SAN_MEMBER_ID, "张三", null);
+
+        MvcResult result = mockMvc.perform(asUser(post("/api/conversations/{id}/messages/stream", conversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .content("{\"question\":\"周末去哪喝茶？\"}"), ADMIN))
                 .andExpect(request().asyncStarted())
                 .andReturn();
 
@@ -199,7 +250,8 @@ class ConversationControllerTest {
                 .contains("{\"text\":\"人民公园喝茶 [1]。\"}")
                 .contains("event:done")
                 .contains("\"assistantMessageId\":2")
-                .contains("\"answer\":\"周末去人民公园喝茶 [1]。\"");
+                .contains("\"answer\":\"周末去人民公园喝茶 [1]。\"")
+                .contains("\"chunkId\":101");
         assertThat(repository.listMessages(conversationId)).hasSize(2);
     }
 

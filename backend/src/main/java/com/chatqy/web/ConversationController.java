@@ -113,8 +113,10 @@ public class ConversationController {
     public List<ChatMessageResponse> messages(
             @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
             @PathVariable long conversationId) {
+        boolean admin = currentUser.isAdmin();
         return chatService.listMessagesForUser(conversationId, currentUser.id()).stream()
                 .map(ChatMessageResponse::from)
+                .map(message -> ChatResponseSanitizer.sanitize(message, admin))
                 .toList();
     }
 
@@ -124,7 +126,8 @@ public class ConversationController {
             @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
             @PathVariable long conversationId,
             @Valid @RequestBody SendMessageRequest request) {
-        return chatService.askForUser(conversationId, currentUser.id(), request.question());
+        ChatExchange exchange = chatService.askForUser(conversationId, currentUser.id(), request.question());
+        return ChatResponseSanitizer.sanitize(exchange, currentUser.isAdmin());
     }
 
     /** SSE 流式问答：delta 事件推送文本增量，done 事件推送落库后的完整结果。 */
@@ -137,6 +140,8 @@ public class ConversationController {
             @Valid @RequestBody SendMessageRequest request) {
         Flux<ConversationStreamEvent> events =
                 chatService.streamForUser(conversationId, currentUser.id(), request.question());
+        boolean admin = currentUser.isAdmin();
+        CitationMarkerStreamFilter markerFilter = admin ? null : new CitationMarkerStreamFilter();
         SseEmitter emitter = new SseEmitter(sseTimeoutMs);
         AtomicReference<Disposable> subscriptionRef = new AtomicReference<>();
 
@@ -156,9 +161,14 @@ public class ConversationController {
                 event -> {
                     try {
                         if (event instanceof ConversationStreamEvent.Delta delta) {
-                            sendEvent(emitter, "delta", new DeltaPayload(delta.text()));
+                            String text = admin ? delta.text() : markerFilter.accept(delta.text());
+                            if (text != null && !text.isEmpty()) {
+                                sendEvent(emitter, "delta", new DeltaPayload(text));
+                            }
                         } else if (event instanceof ConversationStreamEvent.Done done) {
-                            sendEvent(emitter, "done", done.exchange());
+                            ChatExchange exchange =
+                                    ChatResponseSanitizer.sanitize(done.exchange(), admin);
+                            sendEvent(emitter, "done", exchange);
                         }
                     } catch (Exception ex) {
                         dispose(subscriptionRef);

@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 
 const props = defineProps({
   message: { type: Object, required: true },
+  showCitations: { type: Boolean, default: false },
 })
 
 const activeCitation = ref(null)
@@ -24,7 +25,7 @@ const citationMap = computed(() => {
 
 const segments = computed(() => {
   const content = props.message.content || ''
-  if (props.message.role !== 'assistant') {
+  if (props.message.role !== 'assistant' || !props.showCitations) {
     return [{ type: 'text', text: content }]
   }
   const parts = content.split(/(\[\d+\])/g)
@@ -93,10 +94,10 @@ function formatScore(value) {
         <span v-if="message.model && message.model !== 'none'">{{ message.model }}</span>
         <span v-if="message.usage?.totalTokens">tokens {{ message.usage.totalTokens }}</span>
         <span v-if="message.latencyMs != null">{{ message.latencyMs }} ms</span>
-        <span v-if="message.answered === false" class="no-answer-tag">未命中语料</span>
+        <span v-if="message.answered === false" class="no-answer-tag">未命中知识库</span>
       </div>
 
-      <div v-if="message.role === 'assistant' && selectedCitation" class="citation-detail">
+      <div v-if="message.role === 'assistant' && showCitations && selectedCitation" class="citation-detail">
         <div class="citation-detail-head">
           <span class="citation-index">[{{ selectedCitation.index }}]</span>
           <span class="citation-sources">
@@ -115,7 +116,7 @@ function formatScore(value) {
         </div>
       </div>
 
-      <div v-if="message.role === 'assistant' && message.citations?.length" class="citation-bar">
+      <div v-if="message.role === 'assistant' && showCitations && message.citations?.length" class="citation-bar">
         <button
           v-for="citation in message.citations"
           :key="citation.index"

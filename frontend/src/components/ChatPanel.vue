@@ -8,6 +8,7 @@ const props = defineProps({
   streaming: { type: Boolean, default: false },
   loading: { type: Boolean, default: false },
   error: { type: String, default: '' },
+  showCitations: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['send', 'stop', 'rename', 'delete'])
@@ -115,7 +116,8 @@ function onKeydown(event) {
       <div v-else-if="!messages.length" class="empty-chat">
         <div class="empty-chat-icon">💬</div>
         <h2>和{{ conversation.personaSender ? `「${conversation.personaSender}」` : '群聊知识库' }}打个招呼吧</h2>
-        <p>输入一句群聊里常聊的话题，试试基于语料的流式回答，回答里的 [1]、[2] 可以点开看引用原文。</p>
+        <p v-if="showCitations">输入一句群聊里常聊的话题，试试基于语料的流式回答，回答里的 [1]、[2] 可以点开看引用原文。</p>
+        <p v-else>输入一句群聊里常聊的话题，试试基于群聊记录的流式回答。</p>
         <div class="example-prompts">
           <button type="button" class="example-chip" @click="draft = '最近群里都在聊什么？'">最近群里都在聊什么？</button>
           <button type="button" class="example-chip" @click="draft = '周末有什么安排？'">周末有什么安排？</button>
@@ -123,7 +125,12 @@ function onKeydown(event) {
       </div>
 
       <template v-else>
-        <MessageBubble v-for="message in displayMessages" :key="message.id" :message="message" />
+        <MessageBubble
+          v-for="message in displayMessages"
+          :key="message.id"
+          :message="message"
+          :show-citations="showCitations"
+        />
       </template>
     </div>
 
@@ -161,7 +168,8 @@ function onKeydown(event) {
           </svg>
         </button>
       </div>
-      <p class="composer-tip">回答依据全部已入库语料的聊天记录生成；点开引用可核对原文与检索分数。</p>
+      <p v-if="showCitations" class="composer-tip">回答依据全部已入库语料的聊天记录生成；点开引用可核对原文与检索分数。</p>
+      <p v-else class="composer-tip">回答依据已入库的聊天记录生成。</p>
     </footer>
   </section>
 </template>
