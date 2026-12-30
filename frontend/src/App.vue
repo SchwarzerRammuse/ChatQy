@@ -1,23 +1,38 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
+import AuthView from './components/AuthView.vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import NewConversationModal from './components/NewConversationModal.vue'
+import ManageApp from './components/manage/ManageApp.vue'
 import {
   ApiError,
   createConversation,
+  deleteConversation,
+  getAuthToken,
   getConversation,
+  getMe,
   listConversations,
+  listCorpora,
   listMessages,
+  listSpeakers,
+  renameConversation,
+  setAuthToken,
+  setUnauthorizedHandler,
   streamMessage,
 } from './api/chat.js'
 
-const USER_ID_KEY = 'chatqy_user_id'
+const USER_KEY = 'chatqy_auth_user'
 const CORPUS_ID_KEY = 'chatqy_corpus_id'
 
-const userId = ref(localStorage.getItem(USER_ID_KEY) || '1')
-const savedCorpusId = ref(localStorage.getItem(CORPUS_ID_KEY) || '')
+const currentUser = ref(null)
+const authChecking = ref(true)
+const view = ref('chat')
+
 const conversations = ref([])
+const corpora = ref([])
+const speakers = ref([])
+const loadingSpeakers = ref(false)
 const activeConversationId = ref(null)
 const activeConversation = ref(null)
 const messages = ref([])
@@ -30,17 +45,11 @@ const showNewConversation = ref(false)
 const creatingConversation = ref(false)
 const createError = ref('')
 const toast = ref('')
+const savedCorpusId = ref(localStorage.getItem(CORPUS_ID_KEY) || '')
 
 let selectionSeq = 0
 let streamController = null
 let toastTimer = null
-
-function parsePositiveInt(value) {
-  const text = String(value ?? '').trim()
-  if (!/^\d+$/.test(text)) return null
-  const number = Number(text)
-  return Number.isSafeInteger(number) && number > 0 ? number : null
-}
 
 function errorMessage(error) {
   if (error instanceof ApiError) return error.message
@@ -56,17 +65,58 @@ function showToast(message) {
   }, 2600)
 }
 
-async function loadConversations({ keepActive = true, autoSelect = true } = {}) {
-  const parsedUserId = parsePositiveInt(userId.value)
-  if (!parsedUserId) {
-    conversations.value = []
-    sidebarError.value = '请输入大于 0 的用户 ID'
-    return
+function resetChatState() {
+  selectionSeq++
+  activeConversationId.value = null
+  activeConversation.value = null
+  conversations.value = []
+  messages.value = []
+  chatError.value = ''
+  sidebarError.value = ''
+  loadingMessages.value = false
+  loadingConversations.value = false
+}
+
+function handleLogout(message = '') {
+  streamController?.abort()
+  setAuthToken('')
+  localStorage.removeItem(USER_KEY)
+  currentUser.value = null
+  view.value = 'chat'
+  resetChatState()
+  if (message) showToast(message)
+}
+
+setUnauthorizedHandler(() => {
+  if (currentUser.value) {
+    handleLogout('登录已失效，请重新登录')
   }
+})
+
+async function handleAuthenticated(session) {
+  currentUser.value = session.user
+  localStorage.setItem(USER_KEY, JSON.stringify(session.user))
+  view.value = 'chat'
+  await Promise.all([loadConversations(), loadCorpora()])
+}
+
+async function loadCorpora() {
+  try {
+    const list = await listCorpora()
+    corpora.value = Array.isArray(list) ? list : []
+    if (savedCorpusId.value && !corpora.value.some((c) => String(c.id) === String(savedCorpusId.value))) {
+      savedCorpusId.value = ''
+    }
+  } catch {
+    corpora.value = []
+  }
+}
+
+async function loadConversations({ keepActive = true, autoSelect = true } = {}) {
   loadingConversations.value = true
   sidebarError.value = ''
   try {
-    const list = await listConversations(parsedUserId)
+    const list = await listConversations()
     conversations.value = Array.isArray(list) ? list : []
     if (keepActive && activeConversationId.value) {
       const current = conversations.value.find((item) => item.id === activeConversationId.value)
@@ -107,17 +157,21 @@ async function selectConversation(conversationId) {
   }
 }
 
-async function handleUserIdChange(value) {
-  if (isStreaming.value) return
-  userId.value = value
-  localStorage.setItem(USER_ID_KEY, value)
-  selectionSeq++
-  activeConversationId.value = null
-  activeConversation.value = null
-  messages.value = []
-  chatError.value = ''
-  loadingMessages.value = false
-  await loadConversations()
+async function loadSpeakers(corpusId) {
+  if (!corpusId) {
+    speakers.value = []
+    return
+  }
+  loadingSpeakers.value = true
+  speakers.value = []
+  try {
+    const list = await listSpeakers(corpusId)
+    speakers.value = Array.isArray(list) ? list : []
+  } catch {
+    speakers.value = []
+  } finally {
+    loadingSpeakers.value = false
+  }
 }
 
 function openNewConversation() {
@@ -131,8 +185,6 @@ async function handleCreateConversation(payload) {
   createError.value = ''
   try {
     const created = await createConversation(payload)
-    userId.value = String(payload.userId)
-    localStorage.setItem(USER_ID_KEY, userId.value)
     savedCorpusId.value = String(payload.corpusId)
     localStorage.setItem(CORPUS_ID_KEY, savedCorpusId.value)
     showNewConversation.value = false
@@ -149,11 +201,50 @@ async function handleCreateConversation(payload) {
   }
 }
 
+async function handleRenameConversation(conversation) {
+  if (isStreaming.value) return
+  const nextTitle = window.prompt('请输入新的会话标题', conversation.title || '')
+  if (nextTitle === null) return
+  const title = nextTitle.trim()
+  if (!title) {
+    showToast('会话标题不能为空')
+    return
+  }
+  try {
+    const updated = await renameConversation(conversation.id, title)
+    if (activeConversationId.value === conversation.id) {
+      activeConversation.value = updated
+    }
+    await loadConversations({ keepActive: true, autoSelect: false })
+    showToast('会话已重命名')
+  } catch (error) {
+    chatError.value = errorMessage(error)
+  }
+}
+
+async function handleDeleteConversation(conversation) {
+  if (isStreaming.value) return
+  if (!window.confirm(`确认删除会话「${conversation.title || '新会话'}」及其聊天记录吗？`)) return
+  try {
+    await deleteConversation(conversation.id)
+    if (activeConversationId.value === conversation.id) {
+      selectionSeq++
+      activeConversationId.value = null
+      activeConversation.value = null
+      messages.value = []
+    }
+    await loadConversations({ keepActive: false, autoSelect: true })
+    showToast('会话已删除')
+  } catch (error) {
+    chatError.value = errorMessage(error)
+  }
+}
+
 async function refreshActiveConversationMeta(conversationId) {
   try {
     const [conversation, list] = await Promise.all([
       getConversation(conversationId),
-      listConversations(parsePositiveInt(userId.value) || parsePositiveInt(activeConversation.value?.userId) || 1),
+      listConversations(),
     ])
     if (activeConversationId.value === conversationId) {
       activeConversation.value = conversation
@@ -260,36 +351,81 @@ function handleStop() {
   streamController?.abort()
 }
 
-onMounted(() => {
-  loadConversations()
+function handleGoManage() {
+  if (isStreaming.value) return
+  view.value = 'manage'
+}
+
+function handleBackToChat() {
+  view.value = 'chat'
+  loadCorpora()
+  loadConversations({ keepActive: Boolean(activeConversationId.value), autoSelect: !activeConversationId.value })
+}
+
+function corpusDisplayName(conversation) {
+  if (!conversation?.corpusId) return ''
+  const corpus = corpora.value.find((item) => item.id === conversation.corpusId)
+  return corpus ? corpus.name : `语料 #${conversation.corpusId}`
+}
+
+onMounted(async () => {
+  if (getAuthToken()) {
+    try {
+      const user = await getMe()
+      currentUser.value = user
+      localStorage.setItem(USER_KEY, JSON.stringify(user))
+      await Promise.all([loadConversations(), loadCorpora()])
+    } catch {
+      setAuthToken('')
+      localStorage.removeItem(USER_KEY)
+    }
+  }
+  authChecking.value = false
 })
 </script>
 
 <template>
-  <div class="app-shell">
+  <div v-if="authChecking" class="auth-page">
+    <div class="messages-placeholder"><span class="spinner"></span> 正在恢复登录状态…</div>
+  </div>
+
+  <AuthView v-else-if="!currentUser" @authenticated="handleAuthenticated" />
+
+  <ManageApp
+    v-else-if="view === 'manage' && currentUser.role === 'admin'"
+    :user="currentUser"
+    @back="handleBackToChat"
+    @logout="handleLogout()"
+  />
+
+  <div v-else class="app-shell">
     <Sidebar
       :conversations="conversations"
       :active-id="activeConversationId"
-      :user-id="userId"
+      :user="currentUser"
       :loading="loadingConversations"
       :error="sidebarError"
       :busy="isStreaming"
       @select="selectConversation"
       @new="openNewConversation"
-      @update:userId="handleUserIdChange"
       @refresh="loadConversations()"
+      @manage="handleGoManage"
+      @logout="handleLogout()"
     />
 
     <main class="chat-main">
       <ChatPanel
         v-if="activeConversation"
         :conversation="activeConversation"
+        :corpus-name="corpusDisplayName(activeConversation)"
         :messages="messages"
         :streaming="isStreaming"
         :loading="loadingMessages"
         :error="chatError"
         @send="handleSend"
         @stop="handleStop"
+        @rename="handleRenameConversation"
+        @delete="handleDeleteConversation"
       />
 
       <section v-else class="welcome">
@@ -302,24 +438,29 @@ onMounted(() => {
           </p>
           <div class="welcome-points">
             <div><span>01</span> 向量召回 + rerank 精排</div>
-            <div><span>02</span> SSE 流式输出</div>
+            <div><span>02</span> 人设化 Prompt 与 SSE 流式输出</div>
             <div><span>03</span> 引用原文与检索分数可展开</div>
           </div>
           <button type="button" class="primary-button large-button" @click="openNewConversation">
             新建会话，开始聊天
           </button>
-          <p class="welcome-note">当前为本地开发模式：用户登录尚未接入，新建会话时手动填写用户 ID 和语料 ID。</p>
+          <p class="welcome-note">
+            登录会话与聊天记录按当前账号隔离；可用语料由管理员在管理后台上传导入。
+          </p>
         </div>
       </section>
     </main>
 
     <NewConversationModal
       :visible="showNewConversation"
-      :default-user-id="userId"
+      :corpora="corpora"
+      :speakers="speakers"
+      :loading-speakers="loadingSpeakers"
       :default-corpus-id="savedCorpusId"
       :loading="creatingConversation"
       :error="createError"
       @close="showNewConversation = false"
+      @load-speakers="loadSpeakers"
       @submit="handleCreateConversation"
     />
 

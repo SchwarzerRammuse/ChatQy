@@ -1,34 +1,22 @@
 <script setup>
-import { ref, watch } from 'vue'
-
 const props = defineProps({
   conversations: { type: Array, default: () => [] },
   activeId: { type: Number, default: null },
-  userId: { type: [String, Number], default: '1' },
+  user: { type: Object, required: true },
   loading: { type: Boolean, default: false },
   error: { type: String, default: '' },
   busy: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['select', 'new', 'update:userId', 'refresh'])
-
-const localUserId = ref(String(props.userId ?? ''))
-
-watch(
-  () => props.userId,
-  (value) => {
-    localUserId.value = String(value ?? '')
-  },
-)
-
-function commitUserId() {
-  const value = localUserId.value.trim()
-  emit('update:userId', value)
-}
+const emit = defineEmits(['select', 'new', 'refresh', 'manage', 'logout'])
 
 function formatTime(value) {
   if (!value) return ''
   return String(value).replace('T', ' ').slice(5, 16)
+}
+
+function initial(name) {
+  return (name || '?').slice(0, 1).toUpperCase()
 }
 </script>
 
@@ -42,25 +30,24 @@ function formatTime(value) {
       </div>
     </div>
 
-    <div class="dev-user-box">
-      <label for="userIdInput">本地开发用户 ID</label>
-      <div class="inline-field">
-        <input
-          id="userIdInput"
-          v-model="localUserId"
-          class="text-input"
-          inputmode="numeric"
-          placeholder="例如 1"
-          :disabled="busy"
-          @change="commitUserId"
-          @keydown.enter.prevent="commitUserId"
-        />
-        <button class="icon-button" type="button" title="刷新会话列表" :disabled="loading || busy" @click="emit('refresh')">
-          ⟳
-        </button>
+    <div class="account-box">
+      <div class="account-avatar">{{ initial(user.username) }}</div>
+      <div class="account-info">
+        <div class="account-name">{{ user.username }}</div>
+        <div class="account-role">{{ user.role === 'admin' ? '管理员' : '普通用户' }}</div>
       </div>
-      <p class="field-hint">登录接入前先手动填写，用来区分会话列表归属。</p>
+      <button type="button" class="text-button" :disabled="busy" @click="emit('logout')">退出</button>
     </div>
+
+    <button
+      v-if="user.role === 'admin'"
+      type="button"
+      class="secondary-button manage-entry"
+      :disabled="busy"
+      @click="emit('manage')"
+    >
+      管理后台
+    </button>
 
     <button class="new-chat-button" type="button" :disabled="busy" @click="emit('new')">
       <span>＋</span> 新建会话
@@ -68,7 +55,12 @@ function formatTime(value) {
 
     <div class="sidebar-section-title">
       <span>会话记录</span>
-      <span v-if="conversations.length" class="count-badge">{{ conversations.length }}</span>
+      <span class="sidebar-title-right">
+        <button type="button" class="mini-icon-button" title="刷新会话列表" :disabled="loading || busy" @click="emit('refresh')">
+          ⟳
+        </button>
+        <span v-if="conversations.length" class="count-badge">{{ conversations.length }}</span>
+      </span>
     </div>
 
     <div class="conversation-list">
@@ -101,8 +93,8 @@ function formatTime(value) {
     </div>
 
     <div class="sidebar-footer">
-      <span class="status-dot"></span>
-      本地开发模式 · 登录功能后续接入
+      <span class="status-dot active"></span>
+      已登录 · 会话与聊天记录按账号隔离
     </div>
   </aside>
 </template>

@@ -4,13 +4,14 @@ import MessageBubble from './MessageBubble.vue'
 
 const props = defineProps({
   conversation: { type: Object, required: true },
+  corpusName: { type: String, default: '' },
   messages: { type: Array, default: () => [] },
   streaming: { type: Boolean, default: false },
   loading: { type: Boolean, default: false },
   error: { type: String, default: '' },
 })
 
-const emit = defineEmits(['send', 'stop'])
+const emit = defineEmits(['send', 'stop', 'rename', 'delete'])
 
 const draft = ref('')
 const messagesEl = ref(null)
@@ -72,16 +73,34 @@ function onKeydown(event) {
       <div class="chat-header-main">
         <h1>{{ conversation.title || '新会话' }}</h1>
         <div class="chat-header-tags">
-          <span class="tag">语料 #{{ conversation.corpusId }}</span>
+          <span class="tag">{{ corpusName || `语料 #${conversation.corpusId}` }}</span>
           <span v-if="conversation.personaSender" class="tag persona-tag">
             模拟群友：{{ conversation.personaSender }}
           </span>
           <span v-else class="tag">通用群聊问答</span>
         </div>
       </div>
-      <div class="header-status" :class="{ active: streaming }">
-        <span class="status-dot"></span>
-        {{ streaming ? '正在生成…' : 'RAG 已就绪' }}
+      <div class="chat-header-actions">
+        <button
+          type="button"
+          class="ghost-button"
+          :disabled="streaming"
+          @click="emit('rename', conversation)"
+        >
+          重命名
+        </button>
+        <button
+          type="button"
+          class="ghost-button danger-text"
+          :disabled="streaming"
+          @click="emit('delete', conversation)"
+        >
+          删除
+        </button>
+        <div class="header-status" :class="{ active: streaming }">
+          <span class="status-dot"></span>
+          {{ streaming ? '正在生成…' : 'RAG 已就绪' }}
+        </div>
       </div>
     </header>
 

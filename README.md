@@ -8,10 +8,10 @@
 
 ```text
 ChatQy/
-├── backend/       # Spring Boot 后端
-├── frontend/      # Vue 3 前端（后续阶段创建）
-├── sql/           # MySQL 建表脚本
-├── docs/          # 设计/学习笔记（后续补充）
+├── backend/       # Spring Boot 后端（RAG、认证、管理端、评测、数据分析）
+├── frontend/      # Vue 3 前端（chat 端 + manage 管理后台）
+├── source/        # 上传/导入的原始群聊 Markdown（不提交 Git）
+├── sql/           # MySQL 建表脚本（V1 -> V2 -> V3）
 ├── .env.example   # 配置模板
 ├── .gitignore
 └── README.md
@@ -37,8 +37,10 @@ ChatQy/
 - [x] 向量召回服务（Spring AI `SearchRequest` + `FilterExpressionBuilder`，支持 `topK`、相似度阈值、`corpus_id` 过滤、可选 `speakers` 过滤；已验证真实 Qdrant 检索与结果映射）
 - [x] rerank 精排流水线（`ChunkSearchService`：粗召回 30 条 -> `BAAI/bge-reranker-v2-m3` 精排 -> 取 top 5；已验证真实 Qdrant + rerank API）
 - [x] 上下文组装与 RAG 回答（`PromptContextBuilder`：去重、引用编号、上下文 token 预算；`ChatGenerationService`：Spring AI `ChatClient` 调 DeepSeek 生成带引用回答并返回 token 用量；已验证真实全链路）
-- [ ] 流式输出、会话/聊天记录落库与接口
-- [ ] 登录、会话历史与 Vue 3 前端
+- [x] 流式输出、会话/聊天记录落库与接口
+- [x] 登录注册、会话归属隔离与 Vue 3 chat 前端
+- [x] 管理后台后端与前端：用户管理、语料上传/导出/删除、异步向量化与 HNSW 参数、运行参数 global/local 覆盖、测试评测（hit/recall/mrr）、数据分析（token 用量与会话记录）
+- [x] 全链路集成冒烟（API + 无头 Chrome UI）与三份真实群聊语料导入（共 25,697 + 13,441 + 28,341 条消息、9,952 个候选切片，向量化由管理后台按需启动）
 
 ### 切片策略
 
@@ -63,11 +65,17 @@ ChatQy/
 
 ## 数据库初始化
 
+按顺序执行（任一步已执行可跳过）：
+
 ```bash
 mysql -u root -p < sql/V1__init_schema.sql
+mysql -u root -p < sql/V2__qdrant_point_id_uuid.sql
+mysql -u root -p < sql/V3__evaluation.sql
 ```
 
-已有旧库（`chunk.qdrant_point_id` 还是 `BIGINT`）时，额外执行一次 `sql/V2__qdrant_point_id_uuid.sql`。
+- `V1__init_schema.sql`：用户、语料、消息、切片、会话、聊天记录、运行参数等核心表；
+- `V2__qdrant_point_id_uuid.sql`：`chunk.qdrant_point_id` 从 BIGINT 改为 CHAR(36)（旧库迁移用）；
+- `V3__evaluation.sql`：测试问题、期望切片、评测运行三张表。
 
 ## Qdrant 与向量化
 
@@ -129,16 +137,46 @@ mysql -u root -p < sql/V1__init_schema.sql
 
 ## Web API（chat 端核心接口）
 
-当前阶段尚未接入登录/权限校验，接口直接接收 `userId`、`conversationId`；后续登录完成后改为从登录态取当前用户并校验会话归属。
+除公开接口外，`/api/**` 都需要请求头 `Authorization: Bearer <token>`。当前用户从 token 中解析，普通用户只能访问自己的会话；`/api/manage/**` 仅 `admin` 角色可访问。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `POST` | `/api/conversations` | 创建会话，请求体 `{userId, corpusId, personaSender?, title?}`，返回 201 和会话信息 |
-| `GET` | `/api/conversations?userId=...` | 查询某用户的会话列表，按 `updated_at` 倒序 |
-| `GET` | `/api/conversations/{conversationId}` | 查询会话详情 |
-| `GET` | `/api/conversations/{conversationId}/messages` | 查询会话的全部聊天记录（含引用与 token 用量） |
-| `POST` | `/api/conversations/{conversationId}/messages` | 同步问答并落库，请求体 `{question}`，返回 `ChatExchange` |
-| `POST` | `/api/conversations/{conversationId}/messages/stream` | SSE 流式问答并落库，请求体 `{question}`，响应 `text/event-stream;charset=UTF-8` |
+| `POST` | `/api/auth/register` | 注册普通用户，返回 `{token, expiresInSeconds, user}`（201） |
+| `POST` | `/api/auth/login` | 登录，返回 `{token, expiresInSeconds, user}` |
+| `GET` | `/api/auth/me` | 当前登录用户 |
+| `PUT` | `/api/auth/password` | 修改密码 `{oldPassword, newPassword}` |
+| `POST` | `/api/conversations` | 创建会话，请求体 `{corpusId, personaSender?, title?}`，返回 201 |
+| `GET` | `/api/conversations` | 查询当前用户的会话列表，按 `updated_at` 倒序 |
+| `GET/PATCH/DELETE` | `/api/conversations/{id}` | 查询详情 / 重命名 `{title}` / 删除会话（204） |
+| `GET` | `/api/conversations/{id}/messages` | 查询会话的全部聊天记录（含引用与 token 用量） |
+| `POST` | `/api/conversations/{id}/messages` | 同步问答并落库，请求体 `{question}` |
+| `POST` | `/api/conversations/{id}/messages/stream` | SSE 流式问答并落库，请求体 `{question}`，响应 `text/event-stream;charset=UTF-8` |
+| `GET` | `/api/corpora` | 已就绪语料目录（新建会话用） |
+| `GET` | `/api/corpora/{id}/speakers` | 语料内的群友列表与消息数（选择虚拟群友用） |
+
+登录与初始化：
+
+- 首次启动且没有启用管理员时，`AdminBootstrap` 自动创建引导管理员：用户名 `chatqy.auth.bootstrap-admin-username`（默认 `admin`），密码 `chatqy.auth.bootstrap-admin-password`（默认 `admin123`）；启动日志会打 WARN 提醒修改密码。
+- 登录 token 为无状态 HMAC-SHA256 签名串，默认有效期 168 小时（`chatqy.auth.ttl-hours`）；密钥 `chatqy.auth.token-secret` 可用环境变量 `CHATQY_TOKEN_SECRET` 覆盖，生产环境务必修改（至少 16 个字符）。
+- 密码使用 JDK `PBKDF2WithHmacSHA256`（120000 次迭代、随机盐）存储，数据库不存明文。
+- 未登录或 token 失效返回 `401 UNAUTHORIZED`；普通用户访问管理端返回 `403 FORBIDDEN`；访问不属于自己的会话统一返回 `404 CONVERSATION_NOT_FOUND`。
+
+运行参数与配额：
+
+- config 默认值来自 `application.yml`，`runtime_config` 表可存 `global` 与 `conversation` 两级覆盖，读取优先级为 `conversation > global > yml 默认值`，修改后新请求立即生效（`RuntimeConfigService`）。
+- 可配置 key：`rerank.candidate_top_k`、`retrieval.similarity_threshold`、`rerank.top_n`、`context.max_tokens`、`context.max_chunks`、`quota.user_max_tokens`、`quota.conversation_max_tokens`（后两个为 0 表示不限制）。
+- 问答前按有效参数检查 token 配额，超限返回 `429 TOKEN_QUOTA_EXCEEDED` 且不写入用户消息。
+- 会话可绑定 `persona_sender`，生成时在系统提示中追加“模拟该群友第一人称口吻、仍只依据聊天记录、不得编造”。
+
+管理端接口（均需 admin）：
+
+- 用户：`GET/POST /api/manage/users`、`PUT/DELETE /api/manage/users/{id}`（可改角色、启用状态、重置密码；不能删除/降级/禁用当前登录管理员，至少保留一个启用管理员）。
+- 语料：`GET/POST /api/manage/corpora`（POST 为 multipart `file` 上传 Markdown，保存到 `chatqy.storage.source-dir` 默认 `../source` 并导入切片）、`GET /api/manage/corpora/{id}/export`（下载原文件）、`DELETE /api/manage/corpora/{id}`（先删 Qdrant 向量点，再删 MySQL 数据与源文件）。
+- 向量：`GET .../vector/corpora/{id}/chunks`（分页/状态/关键词过滤）、`GET .../chunk-stats`、`POST .../index?retryFailed=false|true`（后台单线程异步向量化）、`GET .../index/status`、`GET/PUT /api/manage/vector/settings`（HNSW 的 m / ef_construct / ef_search；m、ef_construct 同步更新 Qdrant 集合配置，ef_search 目前仅持久化，受 Spring AI QdrantVectorStore 未暴露查询级参数限制）。
+- 参数：`GET /api/manage/configs`、`PUT /api/manage/configs/global`、`PUT/DELETE /api/manage/configs/conversations/{id}`（body 为 `{values: {key: "value"}}`）。
+- 评测：`GET/POST/PUT/DELETE /api/manage/evaluation/questions...`、`POST /api/manage/evaluation/questions/{id}/run`、`POST /api/manage/evaluation/run`、`GET /api/manage/evaluation/latest`；按 `candidateTopK` 向量粗召回 + rerank 精排计算 hit@k / recall@k / mrr@k（k = 1, 3, 5），并保存参数与检索排名快照。
+- 分析：`GET /api/manage/analytics/overview`、`tokens/by-day|by-user|by-model`、`conversations`、`conversations/{id}/messages`。
+- 统一错误体为 `{"code":"...","message":"..."}`，包括 `400 VALIDATION_ERROR/BAD_REQUEST/CORPUS_IMPORT_ERROR`、`401/403`、`404`、`413`、`429 TOKEN_QUOTA_EXCEEDED`、`502 QDRANT_ADMIN_ERROR/UPSTREAM_ERROR`、`500 INTERNAL_ERROR`。
 
 SSE 事件格式：
 
@@ -157,16 +195,18 @@ SSE 事件格式：
 ## chat 前端（frontend/）
 
 - 技术栈：Vue 3 + Vite，无额外 UI 组件库；本地开发通过 Vite 代理把 `/api` 转发到 `http://127.0.0.1:8080`，不需要额外配置 CORS。
-- 页面结构：左侧会话栏（本地开发用户 ID、会话列表、新建会话）+ 右侧聊天区（会话标题、虚拟群友标签、消息流、引用展开、输入框）。
-- 已实现交互：
-  - 新建会话弹窗：填写用户 ID、语料 ID、虚拟群友（可选）、标题（可选）；用户 ID 和语料 ID 会记到 `localStorage`，登录功能接入前先手动填写；
-  - 会话列表与切换：按 `userId` 加载会话，切换会话时并行拉取详情和聊天记录；首轮提问后自动刷新标题和列表顺序；
-  - 流式问答：用 `fetch` + `ReadableStream` 解析 POST SSE（`delta` / `done` / `error` 事件），逐段显示回答，完成后展示引用、模型、token 用量和耗时；
-  - 停止生成：通过 `AbortController` 中断请求，并重新拉取服务端已落库的消息；
-  - 引用展开：回答中的 `[1]`、`[2]` 内联标记和下方引用 chip 均可点击，展开原文、发言人、时间范围、向量分、rerank 分和切片 ID；
-  - 异常处理：接口错误、SSE 错误事件、网络断开、空响应都有页内提示；中文 SSE 以 UTF-8 正常显示。
-- 文件说明：`src/App.vue` 管理会话/消息状态与发送流程，`src/api/chat.js` 封装 REST 与 SSE 解析，`src/components/` 为 `Sidebar`、`ChatPanel`、`MessageBubble`、`NewConversationModal` 四个组件，`src/styles.css` 为整体样式。
-- 已验证：`npm run build` 通过；无头 Chrome 对前端做了完整交互冒烟（新建会话 -> 发送问题 -> 流式回答 -> 引用展开 -> 切换用户刷新会话），控制台无错误；Vite `/api` 代理已联调真实后端 `/api/health`。
+- 登录与权限：未登录显示登录/注册页（`AuthView.vue`）；token 存 `localStorage`，刷新页面用 `/api/auth/me` 恢复登录态；401 时自动退出并提示重新登录。普通用户看不到管理后台入口，管理员在侧栏可见“管理后台”。
+- chat 端页面：左侧会话栏（账号信息、退出、新建会话、会话列表、刷新）+ 右侧聊天区（标题、语料名、虚拟群友人设标签、重命名/删除、流式回答、引用展开）。新建会话从后端拉取可用语料与群友列表，不再手填 userId/corpusId。
+- 聊天交互：流式回答（`fetch` + `ReadableStream` 解析 `delta` / `done` / `error`）、停止生成、首轮提问自动生成标题、回答内 `[1]` 引用和引用 chip 展开原文/发言人/时间/向量分/rerank 分。
+- 管理后台（`src/components/manage/`）：
+  - `ManageAnalytics.vue`：概览统计、最近评测指标、token 按天/用户/模型、全部用户会话及消息查看；
+  - `ManageCorpora.vue`：上传 Markdown 并导入、语料列表与向量化进度、导出原文件、删除语料；
+  - `ManageVectors.vue`：选语料看切片统计、启动/重试异步向量化并轮询状态、切片列表分页/状态/关键词过滤、HNSW 参数编辑；
+  - `ManageConfigs.vue`：global 参数表单、会话级 local 覆盖编辑与删除；
+  - `ManageEvaluation.vue`：新建/编辑/删除测试问题，从切片预览点选期望切片 ID，单题运行、按语料批量运行，展示最近汇总与逐题指标/检索快照；
+  - `ManageUsers.vue`：新建用户、改角色、启用/禁用、重置密码、删除用户。
+- 文件说明：`src/App.vue` 管理登录态与会话/消息状态，`src/api/chat.js` 封装 REST、鉴权头与 SSE 解析，`src/components/` 包含 `AuthView`、`Sidebar`、`ChatPanel`、`MessageBubble`、`NewConversationModal`，`src/components/manage/` 为管理后台组件，`src/styles.css` 为整体样式。
+- 已验证：`npm run build` 通过；无头 Chrome 完整交互冒烟（注册 -> 新建带人设会话 -> 流式问答与引用 -> 重命名 -> 删除 -> 退出 -> 管理员登录 -> 管理后台六个 tab -> 返回聊天），控制台无错误。
 - 启动方式：先启动后端（见下），再执行：
 
 ```powershell
@@ -175,7 +215,7 @@ npm install
 npm run dev
 ```
 
-打开 `http://127.0.0.1:5173`。当前登录/注册尚未接入，会话归属通过左侧“本地开发用户 ID”和新建会话弹窗里的用户 ID 手动指定。
+打开 `http://127.0.0.1:5173`，用引导管理员 `admin / admin123` 登录（或先注册一个普通用户）。
 
 ## 后端启动
 
@@ -184,3 +224,11 @@ cd backend
 $env:JAVA_HOME = 'C:\Users\laiju\tools\jdk25\jdk-25.0.2'
 & 'C:\Users\laiju\tools\maven\apache-maven-3.9.16\bin\mvn.cmd' spring-boot:run
 ```
+
+启动顺序：MySQL 5.7 → Qdrant（gRPC 6334 / HTTP 6333）→ 后端（8080）→ 前端（5173）。
+
+- 当前本地库已导入 `source/` 下三份真实语料（切片状态均为 `pending`，可在「管理后台 → 向量管理」选择语料启动异步向量化），未提交 Git。
+- 管理后台上下文：
+  - 结构：用户管理（admin/normal 写死权限）、语料管理、向量管理、参数管理、测试评测、数据分析。
+  - 环境变量/配置项见 `.env.example` 与 `application.yml`（`CHATQY_TOKEN_SECRET`、`CHATQY_ADMIN_USERNAME`、`CHATQY_ADMIN_PASSWORD`、`CHATQY_SOURCE_DIR`、`QDRANT_HTTP_PORT`）。
+- 后端测试：`mvn.cmd test` 共 100 个单元测试全部通过（覆盖解析切片、向量索引/召回、rerank、上下文与生成、流式会话、认证与 token、管理端权限、运行参数、评测指标等）。
