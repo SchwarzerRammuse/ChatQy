@@ -2,14 +2,28 @@ package com.chatqy.generation;
 
 import java.util.List;
 
-/** 一次 RAG 回答：回答文本、引用、token 用量、模型与耗时。 */
+import com.chatqy.debug.DebugTrace;
+
+/** 一次 RAG 回答：回答文本、引用、token 用量、模型、耗时与可选调试链路。 */
 public record ChatAnswer(
         String answer,
         List<Citation> citations,
         TokenUsage usage,
         String model,
         long latencyMs,
-        boolean answered) {
+        boolean answered,
+        DebugTrace debugTrace) {
+
+    /** 兼容旧调用/测试：不带调试链路。 */
+    public ChatAnswer(
+            String answer,
+            List<Citation> citations,
+            TokenUsage usage,
+            String model,
+            long latencyMs,
+            boolean answered) {
+        this(answer, citations, usage, model, latencyMs, answered, null);
+    }
 
     public ChatAnswer {
         answer = answer == null ? "" : answer;

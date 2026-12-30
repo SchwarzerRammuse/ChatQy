@@ -2,7 +2,7 @@
 
 群聊 RAG 知识库与群友模拟器（实战学习项目）。
 
-技术栈：Java 25 + Spring Boot 4.2 + Spring AI 2.1 + MySQL 5.7 + Qdrant + Vue 3。
+技术栈：Java 21 + Spring Boot 4.2 + Spring AI 2.1 + MySQL 5.7 + Qdrant + Vue 3。
 
 ## 目录结构
 
@@ -11,7 +11,7 @@ ChatQy/
 ├── backend/       # Spring Boot 后端（RAG、认证、管理端、评测、数据分析）
 ├── frontend/      # Vue 3 前端（chat 端 + manage 管理后台）
 ├── source/        # 上传/导入的原始群聊 Markdown（不提交 Git）
-├── sql/           # MySQL 建表/迁移脚本（V1 -> V2 -> V3 -> V4 -> V5）
+├── sql/           # MySQL 建表/迁移脚本（V1 -> V2 -> V3 -> V4 -> V5 -> V6）
 ├── .env.example   # 配置模板
 ├── .gitignore
 └── README.md
@@ -44,6 +44,7 @@ ChatQy/
 - [x] 统一知识库与群友映射改造：所有语料统一检索（会话不再绑定语料，评测不再绑定语料）；新增真实群友（`group_member`）与语料发言人昵称映射（`corpus_speaker_member`，按语料区分、多对一）；chat 端只能选择已映射的群友，未映射的群友仅可在「管理后台 → 群友管理」中配置
 - [x] 人设范围隔离 + 混合检索 + rerank 最低分阈值：带人设会话只检索该群友映射的 `(corpus_id, speaker)` 切片（通用会话仍全库）；dense + MySQL 关键词双路召回经 RRF 融合后进入 rerank，再丢弃低于 `rerank.min_score`（默认 0.2）的候选；修复跨语料/跨发言人串台
 - [x] 短期记忆：会话把最近最多 6 轮 user/assistant 消息（按 `maxTokens=1200` 从新到旧裁剪）带入生成提示词，用于理解上下文和指代；历史回答里的 `[1]` 引用标记会先剔除；当前检索仍使用本轮问题（检索层问题改写待后续实现）
+- [x] 会话级 debug 模式（仅管理员）：管理员可按会话开启/关闭调试；开启后该会话每次问答都会采集完整数据链路（请求参数、人设范围、Dense 召回、MySQL 关键词召回、RRF 融合、rerank 精排与过滤、最终上下文、system/user prompt、生成用量与耗时），随助手消息持久化到 `chat_message.debug_trace`，可在聊天界面展开 `Debug 链路` 面板回看；普通用户不能开启，接口与 SSE/历史也会剥离 `citations` 和 `debugTrace`
 
 ### 切片策略
 
@@ -76,6 +77,7 @@ mysql -u root -p < sql/V2__qdrant_point_id_uuid.sql
 mysql -u root -p < sql/V3__evaluation.sql
 mysql -u root -p < sql/V4__unified_corpus_and_members.sql
 mysql -u root -p < sql/V5__chunk_fulltext_index.sql
+mysql -u root -p < sql/V6__conversation_debug_trace.sql
 ```
 
 - `V1__init_schema.sql`：用户、语料、消息、切片、会话、聊天记录、运行参数等核心表；
@@ -83,6 +85,7 @@ mysql -u root -p < sql/V5__chunk_fulltext_index.sql
 - `V3__evaluation.sql`：测试问题、期望切片、评测运行三张表；
 - `V4__unified_corpus_and_members.sql`：新增 `group_member`、`corpus_speaker_member` 两张表；`conversation` 去掉 `corpus_id`、新增 `persona_member_id`（人设名称快照仍在 `persona_sender`）；`evaluation_question` / `evaluation_run` 去掉 `corpus_id`。已有语料与 Qdrant 切片无需重新向量化（`corpus_id` 仍保存在 Qdrant payload 中作为来源元数据）。
 - `V5__chunk_fulltext_index.sql`：给 `chunk.text` 增加 `FULLTEXT INDEX ft_chunk_text WITH PARSER ngram`，供混合检索的关键词分支使用（MySQL 5.7 默认 `ngram_token_size=2`，中文按二元切分）；回滚可执行 `ALTER TABLE chunk DROP INDEX ft_chunk_text;`。
+- `V6__conversation_debug_trace.sql`：`conversation` 增加 `debug_enabled TINYINT(1) NOT NULL DEFAULT 0`，`chat_message` 增加 `debug_trace LONGTEXT NULL`（保存调试模式下的完整链路 JSON）；回滚可删除这两列。
 
 ## Qdrant 与向量化
 
@@ -159,8 +162,9 @@ mysql -u root -p < sql/V5__chunk_fulltext_index.sql
 | `PUT` | `/api/auth/password` | 修改密码 `{oldPassword, newPassword}` |
 | `POST` | `/api/conversations` | 创建会话，请求体 `{personaMemberId?, title?}`（不传或 null 表示通用问答；人设不能是未映射群友），返回 201 |
 | `GET` | `/api/conversations` | 查询当前用户的会话列表，按 `updated_at` 倒序 |
-| `GET/PATCH/DELETE` | `/api/conversations/{id}` | 查询详情 / 重命名 `{title}` / 删除会话（204） |
-| `GET` | `/api/conversations/{id}/messages` | 查询会话的全部聊天记录（含引用与 token 用量） |
+| `GET/PATCH/DELETE` | `/api/conversations/{id}` | 查询详情 / 重命名 `{title}` / 删除会话（204）；详情返回 `debugEnabled` |
+| `PUT` | `/api/conversations/{id}/debug` | **仅管理员**：切换会话级调试开关，请求体 `{enabled: true|false}`，返回 `ConversationResponse`；普通用户返回 `403 FORBIDDEN` |
+| `GET` | `/api/conversations/{id}/messages` | 查询会话的全部聊天记录（含引用、token 用量；管理员且消息有调试记录时含 `debugTrace`） |
 | `POST` | `/api/conversations/{id}/messages` | 同步问答并落库，请求体 `{question}` |
 | `POST` | `/api/conversations/{id}/messages/stream` | SSE 流式问答并落库，请求体 `{question}`，响应 `text/event-stream;charset=UTF-8` |
 | `GET` | `/api/members` | chat 端可选虚拟群友目录（仅返回已映射至少一个语料发言人的群友，含 `speakerCount`） |
@@ -196,7 +200,7 @@ mysql -u root -p < sql/V5__chunk_fulltext_index.sql
 SSE 事件格式：
 
 - `event: delta`，`data: {"text":"增量文本"}`；
-- `event: done`，`data: ChatExchange`，包含 `conversationId`、`userMessageId`、`assistantMessageId` 和完整 `ChatAnswer`（含 `citations`、`usage`、模型名、耗时）；
+- `event: done`，`data: ChatExchange`，包含 `conversationId`、`userMessageId`、`assistantMessageId` 和完整 `ChatAnswer`（含 `citations`、`usage`、模型名、耗时；管理员开启 debug 时还含 `debugTrace`，普通用户不含 `citations`/`debugTrace`）；
 - `event: error`，`data: {"code":"STREAM_ERROR","message":"..."}`（流式失败）或 `SSE_TIMEOUT`（超时）。
 
 实现细节：
@@ -205,13 +209,19 @@ SSE 事件格式：
 - 客户端断开、超时或错误时会取消上游 `Flux` 订阅，停止继续消耗大模型流；流式失败不写 assistant 消息，已写入的 user 消息保留。
 - 流结束后写库使用 `Schedulers.boundedElastic()`，避免在 Reactor/NIO 线程上执行 JDBC。
 - `ApiExceptionHandler` 统一返回 `{"code":"...","message":"..."}`：参数校验失败 `400 VALIDATION_ERROR`，参数格式错误 `400 BAD_REQUEST`，会话不存在 `404 CONVERSATION_NOT_FOUND`，检索/rerank/生成等上游失败 `502 UPSTREAM_ERROR`，其他异常 `500 INTERNAL_ERROR`。
+- 会话级 debug 模式（仅管理员）：
+  - 开关存在 `conversation.debug_enabled`，通过 `PUT /api/conversations/{id}/debug` 切换，作用范围是单个会话；前端在聊天顶部为管理员显示“调试模式：开/关”按钮。
+  - 是否真正采集链路由后端同时校验“当前用户是管理员”且“会话已开启 debug”，普通用户即使会话被误设为开启也不会生成或返回 `debugTrace`。
+  - 开启后，`ChunkSearchService.searchWithTrace(...)` 返回 `SearchOutcome`（检索结果 + `SearchTrace`），`ChatGenerationService` 在 `DebugTrace` 中组装 `request`（问题、人设、映射范围、历史条数、TopK、阈值、关键词 TopK、RRF K、rerank TopN、最低分、上下文预算）、`retrieval`（`denseCandidates`、`keywordCandidates`、关键词降级信息、`fusedCandidates`、`rerankCandidates`、`finalCandidates`、`contextCandidates`、`skipReason`、耗时）、`prompt`（systemPrompt、contextText、userPrompt、contextTokens、citationCount）、`generation`（模型、prompt/completion/total token、耗时、是否作答）。
+  - `debugTrace` 随助手消息以 JSON 写入 `chat_message.debug_trace`，历史消息接口原样返回；前端 `DebugTracePanel.vue` 用可折叠分段展示请求参数、① Dense 召回、② MySQL 关键词召回、③ RRF 融合、④ Rerank 精排、⑤ 最终上下文、⑥ Prompt 与上下文、⑦ 生成结果。
+  - 普通用户的所有接口（同步回答、SSE、历史消息）都会通过 `ChatResponseSanitizer` 剥离 `citations` 与 `debugTrace`，与既有“普通用户不显示命中语料”规则一致。
 - 单测通过 standalone MockMvc 覆盖了会话创建/列表/详情/消息查询、同步问答、SSE `delta`/`done`/`error` 事件、参数校验和 404 场景，并验证了中文 SSE 编码；真实 HTTP 冒烟（随机端口 + 本地 MySQL/Qdrant + DeepSeek）验证了 SSE 全链路流式输出、消息落库和聊天记录查询。
 
 ## chat 前端（frontend/）
 
 - 技术栈：Vue 3 + Vite，无额外 UI 组件库；本地开发通过 Vite 代理把 `/api` 转发到 `http://127.0.0.1:8080`，不需要额外配置 CORS。
 - 登录与权限：未登录显示登录/注册页（`AuthView.vue`）；token 存 `localStorage`，刷新页面用 `/api/auth/me` 恢复登录态；401 时自动退出并提示重新登录。普通用户看不到管理后台入口，管理员在侧栏可见“管理后台”。
-- chat 端页面：左侧会话栏（账号信息、退出、新建会话、会话列表、刷新）+ 右侧聊天区（标题、“全库知识库”标签、虚拟群友人设标签、重命名/删除、流式回答、引用展开）。所有语料统一检索，新建会话只需选择已映射的虚拟群友（或通用问答），不再选择语料；没有已映射群友时提示管理员到「群友管理」配置。
+- chat 端页面：左侧会话栏（账号信息、退出、新建会话、会话列表、刷新）+ 右侧聊天区（标题、“全库知识库”标签、虚拟群友人设标签、重命名/删除、流式回答、引用展开）。所有语料统一检索，新建会话只需选择已映射的虚拟群友（或通用问答），不再选择语料；没有已映射群友时提示管理员到「群友管理」配置。管理员额外可见“调试模式：开/关”按钮；开启后助手消息下方出现可展开的 `Debug 链路` 标签与 7 段式面板，关闭时按钮状态与 `debugEnabled` 同步。
 - 聊天交互：流式回答（`fetch` + `ReadableStream` 解析 `delta` / `done` / `error`）、停止生成、首轮提问自动生成标题、回答内 `[1]` 引用和引用 chip 展开原文/发言人/时间/向量分/rerank 分。
 - 管理后台（`src/components/manage/`）：
   - `ManageAnalytics.vue`：概览统计、最近评测指标、token 按天/用户/模型、全部用户会话及消息查看；
@@ -237,7 +247,7 @@ npm run dev
 
 ```powershell
 cd backend
-$env:JAVA_HOME = 'C:\Users\laiju\tools\jdk25\jdk-25.0.2'
+$env:JAVA_HOME = 'C:\Users\laiju\tools\jdk21\jdk-21.0.13.1+2'
 & 'C:\Users\laiju\tools\maven\apache-maven-3.9.16\bin\mvn.cmd' spring-boot:run
 ```
 
@@ -247,4 +257,5 @@ $env:JAVA_HOME = 'C:\Users\laiju\tools\jdk25\jdk-25.0.2'
 - 管理后台上下文：
   - 结构：用户管理（admin/normal 写死权限）、语料管理、群友管理、向量管理、参数管理、测试评测、数据分析。
   - 环境变量/配置项见 `.env.example` 与 `application.yml`（`CHATQY_TOKEN_SECRET`、`CHATQY_ADMIN_USERNAME`、`CHATQY_ADMIN_PASSWORD`、`CHATQY_SOURCE_DIR`、`QDRANT_HTTP_PORT`）。
-- 后端测试：`mvn.cmd test` 共 117 个单元测试全部通过（覆盖解析切片、向量/关键词混合召回、人设范围过滤、RRF 融合、rerank 与最低分阈值、上下文与生成、短期记忆、流式会话、认证与 token、管理端权限、运行参数、群友映射、评测指标、普通用户引用脱敏等）。
+- 后端测试：`mvn.cmd test` 共 118 个单元测试全部通过（覆盖解析切片、向量/关键词混合召回、人设范围过滤、RRF 融合、rerank 与最低分阈值、上下文与生成、短期记忆、流式会话、会话级 debug 链路采集/权限/脱敏、认证与 token、管理端权限、运行参数、群友映射、评测指标、普通用户引用脱敏等）。
+- 本地开发说明：`backend/pom.xml` 的 `java.version` 为 21，IDEA 可直接用 `ChatQyApplication` Debug（无需远程调试）；从旧版本升级到 debug 模式前需先执行 `sql/V6__conversation_debug_trace.sql`。

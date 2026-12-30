@@ -1,9 +1,11 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
+import DebugTracePanel from './DebugTracePanel.vue'
 
 const props = defineProps({
   message: { type: Object, required: true },
   showCitations: { type: Boolean, default: false },
+  showDebug: { type: Boolean, default: false },
 })
 
 const activeCitation = ref(null)
@@ -128,6 +130,11 @@ function formatScore(value) {
           [{{ citation.index }}] {{ (citation.speakers || []).join('、') || '引用' }}
         </button>
       </div>
+
+      <DebugTracePanel
+        v-if="message.role === 'assistant' && showDebug && message.debugTrace"
+        :trace="message.debugTrace"
+      />
     </div>
   </div>
 </template>

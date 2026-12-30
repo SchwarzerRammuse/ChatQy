@@ -23,6 +23,7 @@ import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.Filter;
 
+import com.chatqy.debug.DebugTrace;
 import com.chatqy.importer.chunk.TokenCounter;
 import com.chatqy.memory.MemoryOptions;
 import com.chatqy.retrieval.ChunkRetrievalService;
@@ -317,6 +318,74 @@ class ChatGenerationServiceTest {
                 .contains("张三");
         assertThat(chatModel.lastPrompt.getUserMessage().getText())
                 .contains("周末去哪喝茶？");
+    }
+
+    @Test
+    void shouldAttachDebugTraceOnlyWhenDebugEnabled() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(singleDocument());
+        ChunkSearchService searchService = searchService(
+                vectorStore, new FakeRerankClient(List.of(new RerankItem(0, 0.9))));
+        FakeChatModel chatModel = new FakeChatModel();
+        chatModel.response = response("周末去人民公园喝茶 [1]。", 120, 25, 145);
+        ChatGenerationService service = generationService(searchService, chatModel);
+
+        ChatAnswer normal = service.answer("周末去哪喝茶？");
+        assertThat(normal.debugTrace()).isNull();
+
+        ChatAnswer debug = service.answer(
+                "张三",
+                List.of(new SpeakerScope(7L, "张三")),
+                "周末去哪喝茶？",
+                new GenerationParams(10, 0.0, 5, 0.2, 1000, 5),
+                List.of(new ChatHistoryMessage("user", "之前聊过什么")),
+                true);
+
+        assertThat(normal.debugTrace()).isNull();
+        assertThat(debug.debugTrace()).isNotNull();
+        var trace = debug.debugTrace();
+        assertThat(trace.request().question()).isEqualTo("周末去哪喝茶？");
+        assertThat(trace.request().personaSender()).isEqualTo("张三");
+        assertThat(trace.request().speakerScopes()).containsExactly(new DebugTrace.ScopeInfo(7L, "张三"));
+        assertThat(trace.request().historyCount()).isEqualTo(1);
+        assertThat(trace.request().candidateTopK()).isEqualTo(10);
+        assertThat(trace.request().keywordTopK()).isEqualTo(30);
+        assertThat(trace.request().rrfK()).isEqualTo(60);
+        assertThat(trace.retrieval().denseCandidates()).hasSize(1);
+        assertThat(trace.retrieval().fusedCandidates()).hasSize(1);
+        assertThat(trace.retrieval().rerankCandidates().get(0).kept()).isTrue();
+        assertThat(trace.retrieval().finalCandidates()).hasSize(1);
+        assertThat(trace.retrieval().contextCandidates()).hasSize(1);
+        assertThat(trace.prompt().systemPrompt()).contains("张三");
+        assertThat(trace.prompt().userPrompt()).contains("【参考资料】").contains("周末去哪喝茶？");
+        assertThat(trace.prompt().contextText()).contains("人民公园喝茶");
+        assertThat(trace.generation().answered()).isTrue();
+        assertThat(trace.generation().model()).isEqualTo("deepseek-chat");
+        assertThat(trace.generation().totalTokens()).isEqualTo(145);
+    }
+
+    @Test
+    void shouldAttachDebugTraceToStreamDoneEvent() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(singleDocument());
+        ChunkSearchService searchService = searchService(
+                vectorStore, new FakeRerankClient(List.of(new RerankItem(0, 0.9))));
+        FakeChatModel chatModel = new FakeChatModel();
+        chatModel.streamChunks = List.of(streamResponse("回答 [1]。", 10, 5, 15));
+        ChatGenerationService service = generationService(searchService, chatModel);
+
+        List<ChatStreamEvent> events = service.stream(
+                "张三",
+                List.of(new SpeakerScope(7L, "张三")),
+                "问题",
+                new GenerationParams(10, 0.0, 5, 0.2, 1000, 5),
+                List.of(),
+                true).collectList().block();
+
+        ChatAnswer answer = ((ChatStreamEvent.Done) events.get(events.size() - 1)).answer();
+        assertThat(answer.debugTrace()).isNotNull();
+        assertThat(answer.debugTrace().retrieval().denseCandidates()).hasSize(1);
+        assertThat(answer.debugTrace().generation().answered()).isTrue();
     }
 
     private static ChunkSearchService searchService(FakeVectorStore vectorStore, RerankClient rerankClient) {

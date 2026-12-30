@@ -281,6 +281,49 @@ class ChunkSearchServiceTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void shouldCollectFullSearchTraceIncludingFilteredRerankCandidates() {
+        FakeVectorStore vectorStore = new FakeVectorStore();
+        vectorStore.documents = List.of(
+                document("id-a", 101, "切片A"),
+                document("id-b", 102, "切片B"));
+        ChunkRetrievalService retriever = new ChunkRetrievalService(
+                vectorStore, new RetrievalOptions(10, 0.0));
+        FakeKeywordRetriever keywordRetriever = new FakeKeywordRetriever(List.of(
+                keywordChunk(102, "切片B", 8.0)));
+        FakeRerankClient rerankClient = new FakeRerankClient(List.of(
+                new RerankItem(0, 0.90),
+                new RerankItem(1, 0.15)));
+        ChunkSearchService service = new ChunkSearchService(
+                retriever,
+                keywordRetriever,
+                rerankClient,
+                new RerankOptions(30, 5, 0.20),
+                new RetrievalOptions(10, 0.0, 30, 60));
+
+        SearchOutcome outcome = service.searchWithTrace(
+                new RetrievalRequest("切片", 30, 0.0, List.of()), 5, 0.20);
+
+        assertThat(outcome.chunks()).hasSize(1);
+        assertThat(outcome.chunks().get(0).chunk().chunkId()).isEqualTo(102L);
+        SearchTrace trace = outcome.trace();
+        assertThat(trace.denseCandidates()).hasSize(2);
+        assertThat(trace.keywordCandidates()).hasSize(1);
+        assertThat(trace.fusedCandidates()).hasSize(2);
+        assertThat(trace.fusedCandidates().get(0).chunkId()).isEqualTo(102L);
+        assertThat(trace.fusedCandidates().get(0).coarseRank()).isEqualTo(1);
+        assertThat(trace.fusedCandidates().get(0).denseRank()).isEqualTo(2);
+        assertThat(trace.fusedCandidates().get(0).keywordRank()).isEqualTo(1);
+        assertThat(trace.rerankCandidates()).hasSize(2);
+        assertThat(trace.rerankCandidates().get(0).kept()).isTrue();
+        assertThat(trace.rerankCandidates().get(1).kept()).isFalse();
+        assertThat(trace.rerankCandidates().get(1).dropReason()).contains("rerank.minScore");
+        assertThat(trace.finalCandidates()).hasSize(1);
+        assertThat(trace.keywordTopK()).isEqualTo(30);
+        assertThat(trace.rrfK()).isEqualTo(60);
+        assertThat(trace.skipReason()).isNull();
+    }
+
     private static Document document(String id, int chunkId, String text) {
         LocalDateTime start = LocalDateTime.of(2025, 5, 1, 15, 0);
         Map<String, Object> metadata = new LinkedHashMap<>();

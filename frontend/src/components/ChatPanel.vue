@@ -9,9 +9,10 @@ const props = defineProps({
   loading: { type: Boolean, default: false },
   error: { type: String, default: '' },
   showCitations: { type: Boolean, default: false },
+  canDebug: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['send', 'stop', 'rename', 'delete'])
+const emit = defineEmits(['send', 'stop', 'rename', 'delete', 'toggle-debug'])
 
 const draft = ref('')
 const messagesEl = ref(null)
@@ -78,9 +79,21 @@ function onKeydown(event) {
             模拟群友：{{ conversation.personaSender }}
           </span>
           <span v-else class="tag">通用群聊问答</span>
+          <span v-if="conversation.debugEnabled" class="tag debug-tag">Debug 链路</span>
         </div>
       </div>
       <div class="chat-header-actions">
+        <button
+          v-if="canDebug"
+          type="button"
+          class="ghost-button debug-toggle"
+          :class="{ active: conversation.debugEnabled }"
+          :disabled="streaming"
+          :title="conversation.debugEnabled ? '关闭后本会话后续回答不再记录数据链路' : '开启后本会话后续回答会记录完整数据链路'"
+          @click="emit('toggle-debug', conversation)"
+        >
+          {{ conversation.debugEnabled ? '调试模式：开' : '调试模式：关' }}
+        </button>
         <button
           type="button"
           class="ghost-button"
@@ -130,6 +143,7 @@ function onKeydown(event) {
           :key="message.id"
           :message="message"
           :show-citations="showCitations"
+          :show-debug="showCitations && conversation.debugEnabled"
         />
       </template>
     </div>

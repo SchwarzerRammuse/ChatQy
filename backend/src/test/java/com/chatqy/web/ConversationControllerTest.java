@@ -6,6 +6,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
@@ -32,6 +33,7 @@ import com.chatqy.conversation.ChatMessageRecord;
 import com.chatqy.conversation.ConversationChatService;
 import com.chatqy.conversation.ConversationRecord;
 import com.chatqy.conversation.ConversationRepository;
+import com.chatqy.debug.DebugTrace;
 import com.chatqy.generation.AnswerGenerator;
 import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.ChatStreamEvent;
@@ -316,11 +318,122 @@ class ConversationControllerTest {
                 .andExpect(jsonPath("$.code").value("CONVERSATION_NOT_FOUND"));
     }
 
+    @Test
+    void shouldAllowOnlyAdminToToggleConversationDebug() throws Exception {
+        long adminConversationId = repository.createConversation(7L, ZHANG_SAN_MEMBER_ID, "张三", null);
+        long userConversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
+
+        mockMvc.perform(asUser(put("/api/conversations/{id}/debug", userConversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"enabled\":true}"), USER))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+
+        mockMvc.perform(asUser(put("/api/conversations/{id}/debug", adminConversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"enabled\":true}"), ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.debugEnabled").value(true));
+        assertThat(repository.findConversation(adminConversationId).orElseThrow().debugEnabled()).isTrue();
+
+        mockMvc.perform(asUser(put("/api/conversations/{id}/debug", adminConversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"enabled\":false}"), ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.debugEnabled").value(false));
+        assertThat(repository.findConversation(adminConversationId).orElseThrow().debugEnabled()).isFalse();
+    }
+
+    @Test
+    void shouldReturnDebugTraceForAdminConversationAndHideForNormalUser() throws Exception {
+        long adminConversationId = repository.createConversation(7L, ZHANG_SAN_MEMBER_ID, "张三", null);
+        repository.updateDebugEnabled(adminConversationId, true);
+        generator.debugTrace = sampleTrace("周末去哪喝茶？");
+
+        mockMvc.perform(asUser(post("/api/conversations/{id}/messages", adminConversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"周末去哪喝茶？\"}"), ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer.debugTrace.request.question").value("周末去哪喝茶？"))
+                .andExpect(jsonPath("$.answer.debugTrace.retrieval.fusedCandidates[0].chunkId").value(101))
+                .andExpect(jsonPath("$.answer.debugTrace.prompt.systemPrompt").value("sys"))
+                .andExpect(jsonPath("$.answer.debugTrace.generation.answered").value(true));
+
+        mockMvc.perform(asUser(get("/api/conversations/{id}/messages", adminConversationId), ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[1].debugTrace.request.question").value("周末去哪喝茶？"));
+
+        long userConversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
+        repository.updateDebugEnabled(userConversationId, true);
+        generator.debugTrace = sampleTrace("普通用户问题");
+
+        mockMvc.perform(asUser(post("/api/conversations/{id}/messages", userConversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"普通用户问题\"}"), USER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer.debugTrace").doesNotExist());
+
+        // 普通用户请求不会采集调试链路，即使会话被误开也不能拿到 trace
+        mockMvc.perform(asUser(get("/api/conversations/{id}/messages", userConversationId), USER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[1].debugTrace").doesNotExist());
+        assertThat(repository.listMessages(userConversationId).get(1).debugTrace()).isNull();
+    }
+
+    @Test
+    void shouldIncludeDebugTraceInAdminSseDoneEvent() throws Exception {
+        long conversationId = repository.createConversation(7L, ZHANG_SAN_MEMBER_ID, "张三", null);
+        repository.updateDebugEnabled(conversationId, true);
+        DebugTrace trace = sampleTrace("问题");
+        ChatAnswer debugAnswer = new ChatAnswer(
+                SAMPLE_ANSWER.answer(), SAMPLE_ANSWER.citations(), SAMPLE_ANSWER.usage(),
+                SAMPLE_ANSWER.model(), SAMPLE_ANSWER.latencyMs(), SAMPLE_ANSWER.answered(), trace);
+        generator.debugTrace = trace;
+        generator.streamEvents = List.of(
+                new ChatStreamEvent.Delta("周末去人民公园喝茶 [1]。"),
+                new ChatStreamEvent.Done(debugAnswer));
+
+        MvcResult result = mockMvc.perform(asUser(post("/api/conversations/{id}/messages/stream", conversationId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .content("{\"question\":\"问题\"}"), ADMIN))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(result)).andExpect(status().isOk());
+
+        String body = result.getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(body)
+                .contains("event:done")
+                .contains("\"debugTrace\"")
+                .contains("\"fusedCandidates\"")
+                .contains("\"systemPrompt\":\"sys\"");
+    }
+
+    private static DebugTrace sampleTrace(String question) {
+        return new DebugTrace(
+                new DebugTrace.RequestInfo(question, "张三", List.of(new DebugTrace.ScopeInfo(7L, "张三")), 0,
+                        30, 0.0, 30, 60, 5, 0.2, 1000, 5),
+                new DebugTrace.RetrievalInfo(
+                        List.of(new DebugTrace.ChunkInfo(101, 7, 1, "切片", List.of("张三"), 0.72)),
+                        List.of(),
+                        false,
+                        null,
+                        List.of(new DebugTrace.FusedInfo(101, 7, 1, "切片", List.of("张三"), 0.016, 1, 0, 1)),
+                        List.of(new DebugTrace.RerankInfo(101, 7, 1, "切片", List.of("张三"), 0.95, 1, 1, true, null)),
+                        List.of(new DebugTrace.RerankInfo(101, 7, 1, "切片", List.of("张三"), 0.95, 1, 1, true, null)),
+                        List.of(new DebugTrace.ContextInfo(1, 101, 7, 1, "切片", List.of("张三"), 0.72, 0.95)),
+                        null,
+                        5),
+                new DebugTrace.PromptInfo("sys", "user", "切片", 10, 1),
+                new DebugTrace.GenerationInfo("deepseek-chat", 10, 5, 15, 100, true));
+    }
+
     private static class FakeAnswerGenerator implements AnswerGenerator {
 
         private final ChatAnswer answer;
         List<ChatStreamEvent> streamEvents = List.of();
         RuntimeException streamFailure;
+        DebugTrace debugTrace;
 
         FakeAnswerGenerator(ChatAnswer answer) {
             this.answer = answer;
@@ -328,6 +441,22 @@ class ConversationControllerTest {
 
         @Override
         public ChatAnswer answer(String question) {
+            return answer;
+        }
+
+        @Override
+        public ChatAnswer answer(
+                String personaSender,
+                List<com.chatqy.retrieval.SpeakerScope> speakerScopes,
+                String question,
+                com.chatqy.generation.GenerationParams params,
+                List<com.chatqy.generation.ChatHistoryMessage> history,
+                boolean debug) {
+            if (debug && debugTrace != null) {
+                return new ChatAnswer(
+                        answer.answer(), answer.citations(), answer.usage(),
+                        answer.model(), answer.latencyMs(), answer.answered(), debugTrace);
+            }
             return answer;
         }
 
@@ -375,7 +504,7 @@ class ConversationControllerTest {
             if (current != null) {
                 conversations.put(conversationId, new ConversationRecord(
                         current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
-                        current.title(), current.createdAt(), LocalDateTime.now()));
+                        current.title(), current.createdAt(), LocalDateTime.now(), current.debugEnabled()));
             }
         }
 
@@ -385,7 +514,7 @@ class ConversationControllerTest {
             if (current != null && (current.title() == null || current.title().isBlank())) {
                 conversations.put(conversationId, new ConversationRecord(
                         current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
-                        title, current.createdAt(), current.updatedAt()));
+                        title, current.createdAt(), current.updatedAt(), current.debugEnabled()));
             }
         }
 
@@ -395,7 +524,17 @@ class ConversationControllerTest {
             if (current != null) {
                 conversations.put(conversationId, new ConversationRecord(
                         current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
-                        title, current.createdAt(), LocalDateTime.now()));
+                        title, current.createdAt(), LocalDateTime.now(), current.debugEnabled()));
+            }
+        }
+
+        @Override
+        public void updateDebugEnabled(long conversationId, boolean enabled) {
+            var current = conversations.get(conversationId);
+            if (current != null) {
+                conversations.put(conversationId, new ConversationRecord(
+                        current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
+                        current.title(), current.createdAt(), current.updatedAt(), enabled));
             }
         }
 
@@ -418,10 +557,17 @@ class ConversationControllerTest {
         public long insertAssistantMessage(
                 long conversationId, String content, List<Citation> citations,
                 TokenUsage usage, String model, long latencyMs) {
+            return insertAssistantMessage(conversationId, content, citations, usage, model, latencyMs, null);
+        }
+
+        @Override
+        public long insertAssistantMessage(
+                long conversationId, String content, List<Citation> citations,
+                TokenUsage usage, String model, long latencyMs, DebugTrace debugTrace) {
             long id = ++messageSeq;
             messages.get(conversationId).add(new ChatMessageRecord(
                     id, conversationId, "assistant", content, citations, usage,
-                    model, (int) latencyMs, LocalDateTime.now()));
+                    model, (int) latencyMs, LocalDateTime.now(), debugTrace));
             return id;
         }
 

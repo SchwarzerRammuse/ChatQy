@@ -128,6 +128,12 @@ public class ConversationChatService {
         return loadConversation(conversationId);
     }
 
+    public ConversationRecord setDebugEnabled(long conversationId, long userId, boolean enabled) {
+        getOwnedConversation(conversationId, userId);
+        repository.updateDebugEnabled(conversationId, enabled);
+        return loadConversation(conversationId);
+    }
+
     public void deleteConversation(long conversationId, long userId) {
         getOwnedConversation(conversationId, userId);
         repository.deleteConversation(conversationId);
@@ -137,53 +143,66 @@ public class ConversationChatService {
     public ChatExchange ask(long conversationId, String question) {
         String trimmedQuestion = validateQuestion(question);
         ConversationRecord conversation = loadConversation(conversationId);
-        return askInternal(conversation, trimmedQuestion);
+        return askInternal(conversation, trimmedQuestion, true);
     }
 
     public ChatExchange askForUser(long conversationId, long userId, String question) {
+        return askForUser(conversationId, userId, question, false);
+    }
+
+    public ChatExchange askForUser(long conversationId, long userId, String question, boolean debugAllowed) {
         String trimmedQuestion = validateQuestion(question);
         ConversationRecord conversation = getOwnedConversation(conversationId, userId);
-        return askInternal(conversation, trimmedQuestion);
+        return askInternal(conversation, trimmedQuestion, debugAllowed);
     }
 
     /** 流式一轮问答：用户消息先落库，流结束后再把最终回答和用量落库。 */
     public Flux<ConversationStreamEvent> stream(long conversationId, String question) {
         String trimmedQuestion = validateQuestion(question);
         ConversationRecord conversation = loadConversation(conversationId);
-        return streamInternal(conversation, trimmedQuestion);
+        return streamInternal(conversation, trimmedQuestion, true);
     }
 
     public Flux<ConversationStreamEvent> streamForUser(long conversationId, long userId, String question) {
-        String trimmedQuestion = validateQuestion(question);
-        ConversationRecord conversation = getOwnedConversation(conversationId, userId);
-        return streamInternal(conversation, trimmedQuestion);
+        return streamForUser(conversationId, userId, question, false);
     }
 
-    private ChatExchange askInternal(ConversationRecord conversation, String rawQuestion) {
+    public Flux<ConversationStreamEvent> streamForUser(
+            long conversationId, long userId, String question, boolean debugAllowed) {
+        String trimmedQuestion = validateQuestion(question);
+        ConversationRecord conversation = getOwnedConversation(conversationId, userId);
+        return streamInternal(conversation, trimmedQuestion, debugAllowed);
+    }
+
+    private ChatExchange askInternal(ConversationRecord conversation, String rawQuestion, boolean allowDebug) {
         String trimmedQuestion = validateQuestion(rawQuestion);
         EffectiveParams params = runtimeParams.resolve(conversation.id());
         checkQuota(conversation, params);
         List<ChatHistoryMessage> history = loadRecentHistory(conversation);
         long userMessageId = persistUserMessage(conversation, trimmedQuestion);
+        boolean debug = allowDebug && conversation.debugEnabled();
 
         ChatAnswer answer = answerGenerator.answer(
                 conversation.personaSender(),
                 resolveSpeakerScopes(conversation),
                 trimmedQuestion,
                 params.toGenerationParams(),
-                history);
+                history,
+                debug);
         long assistantMessageId = persistAssistantMessage(conversation.id(), answer);
         log.info("会话 {} 问答落库：userMessageId={}，assistantMessageId={}",
                 conversation.id(), userMessageId, assistantMessageId);
         return new ChatExchange(conversation.id(), userMessageId, assistantMessageId, answer);
     }
 
-    private Flux<ConversationStreamEvent> streamInternal(ConversationRecord conversation, String rawQuestion) {
+    private Flux<ConversationStreamEvent> streamInternal(
+            ConversationRecord conversation, String rawQuestion, boolean allowDebug) {
         String trimmedQuestion = validateQuestion(rawQuestion);
         EffectiveParams params = runtimeParams.resolve(conversation.id());
         checkQuota(conversation, params);
         List<ChatHistoryMessage> history = loadRecentHistory(conversation);
         long userMessageId = persistUserMessage(conversation, trimmedQuestion);
+        boolean debug = allowDebug && conversation.debugEnabled();
 
         return answerGenerator
                 .stream(
@@ -191,7 +210,8 @@ public class ConversationChatService {
                         resolveSpeakerScopes(conversation),
                         trimmedQuestion,
                         params.toGenerationParams(),
-                        history)
+                        history,
+                        debug)
                 // 流结束时要执行 JDBC 写库，切到 boundedElastic，避免占用 Reactor/NIO 线程
                 .publishOn(Schedulers.boundedElastic())
                 .map(event -> mapStreamEvent(conversation.id(), userMessageId, event));
@@ -272,7 +292,8 @@ public class ConversationChatService {
                 answer.citations(),
                 answer.usage(),
                 answer.model(),
-                answer.latencyMs());
+                answer.latencyMs(),
+                answer.debugTrace());
         repository.touchConversation(conversationId);
         return messageId;
     }

@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -23,6 +24,7 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import com.chatqy.auth.AuthException;
 import com.chatqy.auth.CurrentUser;
 import com.chatqy.conversation.ChatExchange;
 import com.chatqy.conversation.ConversationChatService;
@@ -36,6 +38,7 @@ import com.chatqy.web.dto.RenameConversationRequest;
 import com.chatqy.web.dto.SendMessageRequest;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import tools.jackson.databind.json.JsonMapper;
@@ -109,6 +112,18 @@ public class ConversationController {
         chatService.deleteConversation(conversationId, currentUser.id());
     }
 
+    @PutMapping("/{conversationId}/debug")
+    public ConversationResponse setDebug(
+            @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
+            @PathVariable long conversationId,
+            @Valid @RequestBody DebugModeRequest request) {
+        if (!currentUser.isAdmin()) {
+            throw new AuthException(AuthException.Kind.FORBIDDEN, "只有管理员可以开启调试模式");
+        }
+        return ConversationResponse.from(
+                chatService.setDebugEnabled(conversationId, currentUser.id(), request.enabled()));
+    }
+
     @GetMapping("/{conversationId}/messages")
     public List<ChatMessageResponse> messages(
             @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
@@ -126,7 +141,8 @@ public class ConversationController {
             @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
             @PathVariable long conversationId,
             @Valid @RequestBody SendMessageRequest request) {
-        ChatExchange exchange = chatService.askForUser(conversationId, currentUser.id(), request.question());
+        ChatExchange exchange = chatService.askForUser(
+                conversationId, currentUser.id(), request.question(), currentUser.isAdmin());
         return ChatResponseSanitizer.sanitize(exchange, currentUser.isAdmin());
     }
 
@@ -139,7 +155,8 @@ public class ConversationController {
             @PathVariable long conversationId,
             @Valid @RequestBody SendMessageRequest request) {
         Flux<ConversationStreamEvent> events =
-                chatService.streamForUser(conversationId, currentUser.id(), request.question());
+                chatService.streamForUser(
+                        conversationId, currentUser.id(), request.question(), currentUser.isAdmin());
         boolean admin = currentUser.isAdmin();
         CitationMarkerStreamFilter markerFilter = admin ? null : new CitationMarkerStreamFilter();
         SseEmitter emitter = new SseEmitter(sseTimeoutMs);
@@ -226,5 +243,8 @@ public class ConversationController {
     }
 
     private record DeltaPayload(String text) {
+    }
+
+    public record DebugModeRequest(@NotNull Boolean enabled) {
     }
 }

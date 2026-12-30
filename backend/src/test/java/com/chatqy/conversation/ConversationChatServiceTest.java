@@ -12,6 +12,7 @@ import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
+import com.chatqy.debug.DebugTrace;
 import com.chatqy.generation.AnswerGenerator;
 import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.ChatHistoryMessage;
@@ -288,6 +289,46 @@ class ConversationChatServiceTest {
                 .isInstanceOf(ConversationNotFoundException.class);
     }
 
+    @Test
+    void shouldToggleConversationDebugAndPersistTraceOnlyWhenAllowed() {
+        InMemoryConversationRepository repository = new InMemoryConversationRepository();
+        long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
+        FakeAnswerGenerator generator = new FakeAnswerGenerator(SAMPLE_ANSWER);
+        DebugTrace trace = new DebugTrace(
+                new DebugTrace.RequestInfo("问题", "张三", List.of(), 0,
+                        10, 0.0, 30, 60, 5, 0.2, 1000, 5),
+                new DebugTrace.RetrievalInfo(List.of(), List.of(), false, null,
+                        List.of(), List.of(), List.of(), List.of(), null, 3),
+                new DebugTrace.PromptInfo("sys", "user", "", 0, 0),
+                new DebugTrace.GenerationInfo("deepseek-chat", 10, 5, 15, 100, true));
+        generator.debugTraceToReturn = trace;
+        ConversationChatService service = new ConversationChatService(
+                repository, generator, id -> com.chatqy.runtime.EffectiveParams.defaults(), memberLookup());
+
+        ConversationRecord enabled = service.setDebugEnabled(conversationId, 5L, true);
+        assertThat(enabled.debugEnabled()).isTrue();
+
+        // 普通用户请求即使会话开着调试也不能采集链路
+        service.askForUser(conversationId, 5L, "普通请求", false);
+        assertThat(generator.lastDebug).isFalse();
+        assertThat(repository.listMessages(conversationId).get(1).debugTrace()).isNull();
+        repository.messages.get(conversationId).clear();
+        repository.messageSeq = 0;
+
+        ChatExchange exchange = service.askForUser(conversationId, 5L, "调试请求", true);
+        assertThat(generator.lastDebug).isTrue();
+        assertThat(exchange.answer().debugTrace()).isEqualTo(trace);
+        assertThat(repository.listMessages(conversationId).get(1).debugTrace()).isEqualTo(trace);
+
+        service.ask(conversationId, "内部请求");
+        assertThat(generator.lastDebug).isTrue();
+
+        ConversationRecord disabled = service.setDebugEnabled(conversationId, 5L, false);
+        assertThat(disabled.debugEnabled()).isFalse();
+        service.askForUser(conversationId, 5L, "关闭后请求", true);
+        assertThat(generator.lastDebug).isFalse();
+    }
+
     private static class FakeAnswerGenerator implements AnswerGenerator {
 
         private final ChatAnswer answer;
@@ -298,6 +339,8 @@ class ConversationChatServiceTest {
         com.chatqy.generation.GenerationParams lastParams;
         List<ChatStreamEvent> streamEvents = List.of();
         RuntimeException streamFailure;
+        DebugTrace debugTraceToReturn;
+        boolean lastDebug;
 
         FakeAnswerGenerator(ChatAnswer answer) {
             this.answer = answer;
@@ -338,6 +381,24 @@ class ConversationChatServiceTest {
                 List<ChatHistoryMessage> history) {
             lastHistory = history == null ? List.of() : List.copyOf(history);
             return answer(personaSender, speakerScopes, question, params);
+        }
+
+        @Override
+        public ChatAnswer answer(
+                String personaSender,
+                List<SpeakerScope> speakerScopes,
+                String question,
+                com.chatqy.generation.GenerationParams params,
+                List<ChatHistoryMessage> history,
+                boolean debug) {
+            lastDebug = debug;
+            ChatAnswer base = answer(personaSender, speakerScopes, question, params, history);
+            if (debug && debugTraceToReturn != null) {
+                return new ChatAnswer(
+                        base.answer(), base.citations(), base.usage(),
+                        base.model(), base.latencyMs(), base.answered(), debugTraceToReturn);
+            }
+            return base;
         }
 
         @Override
@@ -419,7 +480,7 @@ class ConversationChatServiceTest {
             if (current != null) {
                 conversations.put(conversationId, new ConversationRecord(
                         current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
-                        current.title(), current.createdAt(), LocalDateTime.now()));
+                        current.title(), current.createdAt(), LocalDateTime.now(), current.debugEnabled()));
             }
         }
 
@@ -429,7 +490,7 @@ class ConversationChatServiceTest {
             if (current != null && (current.title() == null || current.title().isBlank())) {
                 conversations.put(conversationId, new ConversationRecord(
                         current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
-                        title, current.createdAt(), current.updatedAt()));
+                        title, current.createdAt(), current.updatedAt(), current.debugEnabled()));
             }
         }
 
@@ -439,7 +500,17 @@ class ConversationChatServiceTest {
             if (current != null) {
                 conversations.put(conversationId, new ConversationRecord(
                         current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
-                        title, current.createdAt(), LocalDateTime.now()));
+                        title, current.createdAt(), LocalDateTime.now(), current.debugEnabled()));
+            }
+        }
+
+        @Override
+        public void updateDebugEnabled(long conversationId, boolean enabled) {
+            ConversationRecord current = conversations.get(conversationId);
+            if (current != null) {
+                conversations.put(conversationId, new ConversationRecord(
+                        current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
+                        current.title(), current.createdAt(), current.updatedAt(), enabled));
             }
         }
 
@@ -467,10 +538,18 @@ class ConversationChatServiceTest {
         public long insertAssistantMessage(
                 long conversationId, String content, List<Citation> citations,
                 TokenUsage usage, String model, long latencyMs) {
+            return insertAssistantMessage(
+                    conversationId, content, citations, usage, model, latencyMs, null);
+        }
+
+        @Override
+        public long insertAssistantMessage(
+                long conversationId, String content, List<Citation> citations,
+                TokenUsage usage, String model, long latencyMs, DebugTrace debugTrace) {
             long id = ++messageSeq;
             messages.get(conversationId).add(new ChatMessageRecord(
                     id, conversationId, "assistant", content, citations, usage,
-                    model, (int) latencyMs, LocalDateTime.now()));
+                    model, (int) latencyMs, LocalDateTime.now(), debugTrace));
             return id;
         }
 

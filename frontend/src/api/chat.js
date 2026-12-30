@@ -156,6 +156,13 @@ export function deleteConversation(conversationId) {
   })
 }
 
+export function setConversationDebug(conversationId, enabled) {
+  return requestJson(`/api/conversations/${encodeURIComponent(conversationId)}/debug`, {
+    method: 'PUT',
+    body: { enabled },
+  })
+}
+
 export function listMessages(conversationId) {
   return requestJson(`/api/conversations/${encodeURIComponent(conversationId)}/messages`)
 }

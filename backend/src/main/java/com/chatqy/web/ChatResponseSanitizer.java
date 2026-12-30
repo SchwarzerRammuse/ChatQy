@@ -35,7 +35,8 @@ public final class ChatResponseSanitizer {
                 answer.usage(),
                 answer.model(),
                 answer.latencyMs(),
-                answer.answered());
+                answer.answered(),
+                null);
     }
 
     public static ChatExchange sanitize(ChatExchange exchange, boolean admin) {
@@ -64,6 +65,7 @@ public final class ChatResponseSanitizer {
                 message.usage(),
                 message.model(),
                 message.latencyMs(),
-                message.createdAt());
+                message.createdAt(),
+                null);
     }
 }

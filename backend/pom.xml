@@ -18,7 +18,7 @@
     <description>ChatQy 群聊 RAG 与群友模拟器后端</description>
 
     <properties>
-        <java.version>25</java.version>
+        <java.version>21</java.version>
         <spring-ai.version>2.1.0</spring-ai.version>
     </properties>
 

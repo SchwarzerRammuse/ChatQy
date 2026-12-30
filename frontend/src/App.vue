@@ -17,6 +17,7 @@ import {
   listMessages,
   renameConversation,
   setAuthToken,
+  setConversationDebug,
   setUnauthorizedHandler,
   streamMessage,
 } from './api/chat.js'
@@ -214,6 +215,22 @@ async function handleDeleteConversation(conversation) {
   }
 }
 
+async function handleToggleDebug(conversation) {
+  if (isStreaming.value || !conversation) return
+  try {
+    const updated = await setConversationDebug(conversation.id, !conversation.debugEnabled)
+    conversations.value = conversations.value.map((item) =>
+      item.id === updated.id ? { ...item, ...updated } : item,
+    )
+    if (activeConversationId.value === updated.id) {
+      activeConversation.value = { ...activeConversation.value, ...updated }
+    }
+    showToast(updated.debugEnabled ? '已开启本会话调试模式' : '已关闭本会话调试模式')
+  } catch (error) {
+    chatError.value = errorMessage(error)
+  }
+}
+
 async function refreshActiveConversationMeta(conversationId) {
   try {
     const [conversation, list] = await Promise.all([
@@ -289,6 +306,7 @@ async function handleSend(question) {
             model: answer.model || null,
             latencyMs: answer.latencyMs ?? null,
             answered: answer.answered ?? null,
+            debugTrace: answer.debugTrace || null,
             streaming: false,
             local: false,
           })
@@ -390,10 +408,12 @@ onMounted(async () => {
         :loading="loadingMessages"
         :error="chatError"
         :show-citations="currentUser.role === 'admin'"
+        :can-debug="currentUser.role === 'admin'"
         @send="handleSend"
         @stop="handleStop"
         @rename="handleRenameConversation"
         @delete="handleDeleteConversation"
+        @toggle-debug="handleToggleDebug"
       />
 
       <section v-else class="welcome">

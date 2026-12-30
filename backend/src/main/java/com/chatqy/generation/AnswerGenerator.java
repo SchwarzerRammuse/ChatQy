@@ -37,6 +37,17 @@ public interface AnswerGenerator {
         return answer(personaSender, speakerScopes, question, params);
     }
 
+    /** 带调试开关的回答；默认实现忽略 debug，方便旧测试替身兼容。 */
+    default ChatAnswer answer(
+            String personaSender,
+            List<SpeakerScope> speakerScopes,
+            String question,
+            GenerationParams params,
+            List<ChatHistoryMessage> history,
+            boolean debug) {
+        return answer(personaSender, speakerScopes, question, params, history);
+    }
+
     Flux<ChatStreamEvent> stream(String question);
 
     default Flux<ChatStreamEvent> stream(String personaSender, String question, GenerationParams params) {
@@ -58,5 +69,16 @@ public interface AnswerGenerator {
             GenerationParams params,
             List<ChatHistoryMessage> history) {
         return stream(personaSender, speakerScopes, question, params);
+    }
+
+    /** 带调试开关的流式回答；默认实现忽略 debug，方便旧测试替身兼容。 */
+    default Flux<ChatStreamEvent> stream(
+            String personaSender,
+            List<SpeakerScope> speakerScopes,
+            String question,
+            GenerationParams params,
+            List<ChatHistoryMessage> history,
+            boolean debug) {
+        return stream(personaSender, speakerScopes, question, params, history);
     }
 }

@@ -10,5 +10,18 @@ public record ConversationRecord(
         String personaSender,
         String title,
         LocalDateTime createdAt,
-        LocalDateTime updatedAt) {
+        LocalDateTime updatedAt,
+        boolean debugEnabled) {
+
+    /** 兼容旧调用/测试：默认关闭调试模式。 */
+    public ConversationRecord(
+            long id,
+            long userId,
+            Long personaMemberId,
+            String personaSender,
+            String title,
+            LocalDateTime createdAt,
+            LocalDateTime updatedAt) {
+        this(id, userId, personaMemberId, personaSender, title, createdAt, updatedAt, false);
+    }
 }

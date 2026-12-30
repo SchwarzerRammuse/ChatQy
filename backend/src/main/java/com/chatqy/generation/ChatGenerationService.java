@@ -16,11 +16,14 @@ import org.springframework.ai.chat.model.Generation;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import com.chatqy.debug.DebugTrace;
 import com.chatqy.importer.chunk.TokenCounter;
 import com.chatqy.memory.MemoryOptions;
 import com.chatqy.retrieval.ChunkSearchService;
 import com.chatqy.retrieval.RerankedChunk;
 import com.chatqy.retrieval.RetrievalRequest;
+import com.chatqy.retrieval.SearchOutcome;
+import com.chatqy.retrieval.SearchTrace;
 import com.chatqy.retrieval.SpeakerScope;
 
 import reactor.core.publisher.Flux;
@@ -82,12 +85,12 @@ public class ChatGenerationService implements AnswerGenerator {
 
     @Override
     public ChatAnswer answer(String question) {
-        return answer(null, null, question, null, List.of());
+        return answer(null, null, question, null, List.of(), false);
     }
 
     @Override
     public ChatAnswer answer(String personaSender, String question, GenerationParams params) {
-        return answer(personaSender, null, question, params, List.of());
+        return answer(personaSender, null, question, params, List.of(), false);
     }
 
     @Override
@@ -96,7 +99,7 @@ public class ChatGenerationService implements AnswerGenerator {
             List<SpeakerScope> speakerScopes,
             String question,
             GenerationParams params) {
-        return answer(personaSender, speakerScopes, question, params, List.of());
+        return answer(personaSender, speakerScopes, question, params, List.of(), false);
     }
 
     @Override
@@ -106,15 +109,31 @@ public class ChatGenerationService implements AnswerGenerator {
             String question,
             GenerationParams params,
             List<ChatHistoryMessage> history) {
+        return answer(personaSender, speakerScopes, question, params, history, false);
+    }
+
+    @Override
+    public ChatAnswer answer(
+            String personaSender,
+            List<SpeakerScope> speakerScopes,
+            String question,
+            GenerationParams params,
+            List<ChatHistoryMessage> history,
+            boolean debug) {
         validateQuestion(question);
         String trimmedQuestion = question.trim();
-        PreparedPrompt prepared = prepare(trimmedQuestion, personaSender, speakerScopes, params, history);
+        PreparedPrompt prepared = prepare(
+                trimmedQuestion, personaSender, speakerScopes, params, history, debug);
 
         BuiltContext context = prepared.context();
         if (context.citations().isEmpty()) {
             long elapsedMs = elapsedMillis(prepared.startNanos());
             log.info("没有可用上下文，返回兜底回答：耗时 {} ms", elapsedMs);
-            return new ChatAnswer(NO_ANSWER_TEXT, List.of(), TokenUsage.ZERO, "none", elapsedMs, false);
+            DebugTrace trace = prepared.debug()
+                    ? buildDebugTrace(prepared, TokenUsage.ZERO, "none", elapsedMs, false)
+                    : null;
+            return new ChatAnswer(
+                    NO_ANSWER_TEXT, List.of(), TokenUsage.ZERO, "none", elapsedMs, false, trace);
         }
 
         ChatResponse response;
@@ -137,17 +156,20 @@ public class ChatGenerationService implements AnswerGenerator {
         log.info("RAG 回答完成：persona={}，历史消息 {} 条，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
                 safePersona(personaSender), prepared.historyCount(), context.citations().size(),
                 usage.promptTokens(), usage.completionTokens(), elapsedMs);
-        return new ChatAnswer(answerText, context.citations(), usage, model, elapsedMs, true);
+        DebugTrace trace = prepared.debug()
+                ? buildDebugTrace(prepared, usage, model, elapsedMs, true)
+                : null;
+        return new ChatAnswer(answerText, context.citations(), usage, model, elapsedMs, true, trace);
     }
 
     @Override
     public Flux<ChatStreamEvent> stream(String question) {
-        return stream(null, null, question, null, List.of());
+        return stream(null, null, question, null, List.of(), false);
     }
 
     @Override
     public Flux<ChatStreamEvent> stream(String personaSender, String question, GenerationParams params) {
-        return stream(personaSender, null, question, params, List.of());
+        return stream(personaSender, null, question, params, List.of(), false);
     }
 
     @Override
@@ -156,7 +178,7 @@ public class ChatGenerationService implements AnswerGenerator {
             List<SpeakerScope> speakerScopes,
             String question,
             GenerationParams params) {
-        return stream(personaSender, speakerScopes, question, params, List.of());
+        return stream(personaSender, speakerScopes, question, params, List.of(), false);
     }
 
     @Override
@@ -166,16 +188,31 @@ public class ChatGenerationService implements AnswerGenerator {
             String question,
             GenerationParams params,
             List<ChatHistoryMessage> history) {
+        return stream(personaSender, speakerScopes, question, params, history, false);
+    }
+
+    @Override
+    public Flux<ChatStreamEvent> stream(
+            String personaSender,
+            List<SpeakerScope> speakerScopes,
+            String question,
+            GenerationParams params,
+            List<ChatHistoryMessage> history,
+            boolean debug) {
         validateQuestion(question);
         String trimmedQuestion = question.trim();
-        PreparedPrompt prepared = prepare(trimmedQuestion, personaSender, speakerScopes, params, history);
+        PreparedPrompt prepared = prepare(
+                trimmedQuestion, personaSender, speakerScopes, params, history, debug);
         BuiltContext context = prepared.context();
 
         if (context.citations().isEmpty()) {
             long elapsedMs = elapsedMillis(prepared.startNanos());
             log.info("没有可用上下文，返回流式兜底回答：耗时 {} ms", elapsedMs);
+            DebugTrace trace = prepared.debug()
+                    ? buildDebugTrace(prepared, TokenUsage.ZERO, "none", elapsedMs, false)
+                    : null;
             ChatAnswer fallback = new ChatAnswer(
-                    NO_ANSWER_TEXT, List.of(), TokenUsage.ZERO, "none", elapsedMs, false);
+                    NO_ANSWER_TEXT, List.of(), TokenUsage.ZERO, "none", elapsedMs, false, trace);
             return Flux.just(
                     new ChatStreamEvent.Delta(NO_ANSWER_TEXT),
                     new ChatStreamEvent.Done(fallback));
@@ -223,8 +260,12 @@ public class ChatGenerationService implements AnswerGenerator {
                 long elapsedMs = elapsedMillis(prepared.startNanos());
                 TokenUsage usage = resolveUsage(
                         usageRef.get(), prepared.systemPrompt(), prepared.userPrompt(), answerText);
+                String model = modelRef.get();
+                DebugTrace trace = prepared.debug()
+                        ? buildDebugTrace(prepared, usage, model, elapsedMs, true)
+                        : null;
                 ChatAnswer answer = new ChatAnswer(
-                        answerText, context.citations(), usage, modelRef.get(), elapsedMs, true);
+                        answerText, context.citations(), usage, model, elapsedMs, true, trace);
                 log.info("RAG 流式回答完成：persona={}，历史消息 {} 条，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
                         safePersona(personaSender), prepared.historyCount(), context.citations().size(),
                         usage.promptTokens(), usage.completionTokens(), elapsedMs);
@@ -240,13 +281,14 @@ public class ChatGenerationService implements AnswerGenerator {
             String personaSender,
             List<SpeakerScope> speakerScopes,
             GenerationParams params,
-            List<ChatHistoryMessage> history) {
+            List<ChatHistoryMessage> history,
+            boolean debug) {
         long startNanos = System.nanoTime();
-        List<RerankedChunk> chunks;
         BuiltContext context;
+        SearchOutcome searchOutcome;
         if (params == null) {
-            chunks = searchService.search(question, speakerScopes);
-            context = contextBuilder.build(chunks);
+            searchOutcome = searchService.searchWithTrace(question, speakerScopes);
+            context = contextBuilder.build(searchOutcome.chunks());
         } else {
             RetrievalRequest coarseRequest = new RetrievalRequest(
                     question,
@@ -254,17 +296,89 @@ public class ChatGenerationService implements AnswerGenerator {
                     params.similarityThreshold(),
                     List.of(),
                     speakerScopes);
-            chunks = searchService.search(
+            searchOutcome = searchService.searchWithTrace(
                     coarseRequest, params.rerankTopN(), params.rerankMinScore());
-            context = contextBuilder.build(chunks, params.toContextOptions());
+            context = contextBuilder.build(searchOutcome.chunks(), params.toContextOptions());
         }
+        SearchTrace searchTrace = debug ? searchOutcome.trace() : null;
         String systemPrompt = buildSystemPrompt(personaSender);
         HistoryBlock historyBlock = formatHistory(history);
         String userPrompt = context.citations().isEmpty()
                 ? ""
                 : buildUserPrompt(question, context.text(), historyBlock.text());
         return new PreparedPrompt(
-                context, systemPrompt, userPrompt, startNanos, historyBlock.messageCount());
+                context, systemPrompt, userPrompt, startNanos, historyBlock.messageCount(),
+                debug, searchTrace, params, question, personaSender, speakerScopes);
+    }
+
+    private DebugTrace buildDebugTrace(
+            PreparedPrompt prepared,
+            TokenUsage usage,
+            String model,
+            long latencyMs,
+            boolean answered) {
+        SearchTrace searchTrace = prepared.searchTrace();
+        GenerationParams params = prepared.params();
+        List<DebugTrace.ChunkInfo> dense = searchTrace.denseCandidates().stream()
+                .map(chunk -> new DebugTrace.ChunkInfo(
+                        chunk.chunkId(), chunk.corpusId(), chunk.chunkIndex(), chunk.text(),
+                        chunk.speakers(), chunk.score()))
+                .toList();
+        List<DebugTrace.ChunkInfo> keyword = searchTrace.keywordCandidates().stream()
+                .map(chunk -> new DebugTrace.ChunkInfo(
+                        chunk.chunkId(), chunk.corpusId(), chunk.chunkIndex(), chunk.text(),
+                        chunk.speakers(), chunk.score()))
+                .toList();
+        List<DebugTrace.FusedInfo> fused = searchTrace.fusedCandidates().stream()
+                .map(item -> new DebugTrace.FusedInfo(
+                        item.chunkId(), item.corpusId(), item.chunkIndex(), item.text(), item.speakers(),
+                        item.fusionScore(), item.denseRank(), item.keywordRank(), item.coarseRank()))
+                .toList();
+        List<DebugTrace.RerankInfo> rerank = searchTrace.rerankCandidates().stream()
+                .map(item -> new DebugTrace.RerankInfo(
+                        item.chunkId(), item.corpusId(), item.chunkIndex(), item.text(), item.speakers(),
+                        item.rerankScore(), item.coarseRank(), item.rerankOrder(), item.kept(), item.dropReason()))
+                .toList();
+        List<DebugTrace.RerankInfo> finalCandidates = searchTrace.finalCandidates().stream()
+                .map(chunk -> new DebugTrace.RerankInfo(
+                        chunk.chunk().chunkId(), chunk.chunk().corpusId(), chunk.chunk().chunkIndex(),
+                        chunk.chunk().text(), chunk.chunk().speakers(), chunk.rerankScore(),
+                        chunk.vectorRank(), chunk.rerankRank(), true, null))
+                .toList();
+        List<DebugTrace.ContextInfo> contextCandidates = prepared.context().citations().stream()
+                .map(citation -> new DebugTrace.ContextInfo(
+                        citation.index(), citation.chunkId(), citation.corpusId(), citation.chunkIndex(),
+                        citation.text(), citation.speakers(), citation.vectorScore(), citation.rerankScore()))
+                .toList();
+
+        DebugTrace.RequestInfo request = new DebugTrace.RequestInfo(
+                prepared.question(),
+                prepared.personaSender(),
+                prepared.speakerScopes() == null
+                        ? List.of()
+                        : prepared.speakerScopes().stream()
+                                .map(scope -> new DebugTrace.ScopeInfo(scope.corpusId(), scope.speaker()))
+                                .toList(),
+                prepared.historyCount(),
+                params == null ? null : params.candidateTopK(),
+                params == null ? null : params.similarityThreshold(),
+                searchTrace.keywordTopK(),
+                searchTrace.rrfK(),
+                params == null ? null : params.rerankTopN(),
+                params == null ? null : params.rerankMinScore(),
+                params == null ? null : params.contextMaxTokens(),
+                params == null ? null : params.contextMaxChunks());
+        DebugTrace.RetrievalInfo retrieval = new DebugTrace.RetrievalInfo(
+                dense, keyword, searchTrace.keywordDegraded(), searchTrace.keywordError(),
+                fused, rerank, finalCandidates, contextCandidates,
+                searchTrace.skipReason(), searchTrace.elapsedMs());
+        DebugTrace.PromptInfo prompt = new DebugTrace.PromptInfo(
+                prepared.systemPrompt(), prepared.userPrompt(), prepared.context().text(),
+                prepared.context().tokenCount(), prepared.context().citations().size());
+        DebugTrace.GenerationInfo generation = new DebugTrace.GenerationInfo(
+                model, usage.promptTokens(), usage.completionTokens(), usage.totalTokens(),
+                latencyMs, answered);
+        return new DebugTrace(request, retrieval, prompt, generation);
     }
 
     /**
@@ -427,6 +541,12 @@ public class ChatGenerationService implements AnswerGenerator {
             String systemPrompt,
             String userPrompt,
             long startNanos,
-            int historyCount) {
+            int historyCount,
+            boolean debug,
+            SearchTrace searchTrace,
+            GenerationParams params,
+            String question,
+            String personaSender,
+            List<SpeakerScope> speakerScopes) {
     }
 }

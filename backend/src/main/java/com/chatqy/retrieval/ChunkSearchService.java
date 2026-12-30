@@ -52,29 +52,17 @@ public class ChunkSearchService {
 
     /** 使用默认候选数与 topN 在全库执行混合召回 + rerank。 */
     public List<RerankedChunk> search(String query) {
-        RetrievalRequest coarseRequest = new RetrievalRequest(
-                query,
-                options.candidateTopK(),
-                retrievalDefaults.similarityThreshold(),
-                List.of(),
-                null);
-        return search(coarseRequest, options.topN(), options.minScore());
+        return searchWithTrace(query).chunks();
     }
 
     /** 使用默认候选参数，在指定人设范围（null=全库，空列表=无结果）内执行混合召回 + rerank。 */
     public List<RerankedChunk> search(String query, List<SpeakerScope> speakerScopes) {
-        RetrievalRequest coarseRequest = new RetrievalRequest(
-                query,
-                options.candidateTopK(),
-                retrievalDefaults.similarityThreshold(),
-                List.of(),
-                speakerScopes);
-        return search(coarseRequest, options.topN(), options.minScore());
+        return searchWithTrace(query, speakerScopes).chunks();
     }
 
     /** 使用调用方传入的粗召回参数与 topN，rerank 最低分使用默认配置。 */
     public List<RerankedChunk> search(RetrievalRequest coarseRequest, int topN) {
-        return search(coarseRequest, topN, options.minScore());
+        return searchWithTrace(coarseRequest, topN).chunks();
     }
 
     /**
@@ -85,6 +73,35 @@ public class ChunkSearchService {
      * @param minScore      rerank 最低分阈值（低于该分丢弃；0 表示不过滤）
      */
     public List<RerankedChunk> search(RetrievalRequest coarseRequest, int topN, double minScore) {
+        return searchWithTrace(coarseRequest, topN, minScore).chunks();
+    }
+
+    public SearchOutcome searchWithTrace(String query) {
+        RetrievalRequest coarseRequest = new RetrievalRequest(
+                query,
+                options.candidateTopK(),
+                retrievalDefaults.similarityThreshold(),
+                List.of(),
+                null);
+        return searchWithTrace(coarseRequest, options.topN(), options.minScore());
+    }
+
+    public SearchOutcome searchWithTrace(String query, List<SpeakerScope> speakerScopes) {
+        RetrievalRequest coarseRequest = new RetrievalRequest(
+                query,
+                options.candidateTopK(),
+                retrievalDefaults.similarityThreshold(),
+                List.of(),
+                speakerScopes);
+        return searchWithTrace(coarseRequest, options.topN(), options.minScore());
+    }
+
+    public SearchOutcome searchWithTrace(RetrievalRequest coarseRequest, int topN) {
+        return searchWithTrace(coarseRequest, topN, options.minScore());
+    }
+
+    /** 混合检索主入口（带完整中间链路）。 */
+    public SearchOutcome searchWithTrace(RetrievalRequest coarseRequest, int topN, double minScore) {
         Objects.requireNonNull(coarseRequest, "coarseRequest 不能为空");
         if (topN <= 0) {
             throw new IllegalArgumentException("topN 必须大于 0");
@@ -92,23 +109,35 @@ public class ChunkSearchService {
         if (Double.isNaN(minScore) || minScore < 0 || minScore > 1) {
             throw new IllegalArgumentException("minScore 必须在 [0, 1] 范围内");
         }
+        long startNanos = System.nanoTime();
         if (coarseRequest.restrictedToPersona() && coarseRequest.speakerScopes().isEmpty()) {
             log.info("人设会话没有任何发言人映射，跳过混合检索");
-            return List.of();
+            SearchTrace trace = new SearchTrace(
+                    List.of(), List.of(), false, null, List.of(), List.of(), List.of(),
+                    retrievalDefaults.keywordTopK(), retrievalDefaults.rrfK(), elapsedMs(startNanos),
+                    "人设会话没有发言人映射，跳过混合检索");
+            return new SearchOutcome(List.of(), trace);
         }
 
-        long startNanos = System.nanoTime();
         List<RetrievedChunk> denseCandidates = retrievalService.search(coarseRequest);
-        List<RetrievedChunk> keywordCandidates = keywordSearch(coarseRequest);
+        KeywordOutcome keywordOutcome = keywordSearch(coarseRequest);
+        List<RetrievedChunk> keywordCandidates = keywordOutcome.candidates();
 
         List<FusedCandidate> candidates = fuse(
                 denseCandidates,
                 keywordCandidates,
                 retrievalDefaults.rrfK(),
                 coarseRequest.topK());
+        List<SearchTrace.FusedCandidate> fusedTraces = toFusedTraces(candidates);
         if (candidates.isEmpty()) {
             log.info("混合召回无候选，跳过 rerank");
-            return List.of();
+            SearchTrace trace = new SearchTrace(
+                    denseCandidates, keywordCandidates,
+                    keywordOutcome.degraded(), keywordOutcome.error(),
+                    fusedTraces, List.of(), List.of(),
+                    retrievalDefaults.keywordTopK(), retrievalDefaults.rrfK(), elapsedMs(startNanos),
+                    "混合召回无候选，跳过 rerank");
+            return new SearchOutcome(List.of(), trace);
         }
 
         List<String> documents = candidates.stream()
@@ -116,17 +145,23 @@ public class ChunkSearchService {
                 .toList();
         List<RerankItem> reranked = rerankClient.rerank(coarseRequest.query(), documents, topN);
         if (reranked == null || reranked.isEmpty()) {
-            return List.of();
+            SearchTrace trace = new SearchTrace(
+                    denseCandidates, keywordCandidates,
+                    keywordOutcome.degraded(), keywordOutcome.error(),
+                    fusedTraces, List.of(), List.of(),
+                    retrievalDefaults.keywordTopK(), retrievalDefaults.rrfK(), elapsedMs(startNanos),
+                    "rerank 返回空结果");
+            return new SearchOutcome(List.of(), trace);
         }
 
         List<RerankedChunk> results = new ArrayList<>();
+        List<SearchTrace.RerankCandidate> rerankTraces = new ArrayList<>();
         Set<Integer> seen = new HashSet<>();
         int filteredOut = 0;
         int rerankRank = 1;
+        int rerankOrder = 0;
         for (RerankItem item : reranked) {
-            if (results.size() >= topN) {
-                break;
-            }
+            rerankOrder++;
             int index = item.index();
             if (index < 0 || index >= candidates.size()) {
                 throw new RerankException("rerank 返回的 index 越界: " + index);
@@ -134,37 +169,71 @@ public class ChunkSearchService {
             if (!seen.add(index)) {
                 throw new RerankException("rerank 返回重复的 index: " + index);
             }
-            if (item.relevanceScore() < minScore) {
+            RetrievedChunk chunk = candidates.get(index).chunk();
+            boolean kept = false;
+            String dropReason = null;
+            if (results.size() >= topN) {
+                dropReason = "超出 topN";
+            } else if (item.relevanceScore() < minScore) {
                 filteredOut++;
-                continue;
+                dropReason = "低于 rerank.minScore";
+            } else {
+                results.add(new RerankedChunk(
+                        chunk,
+                        item.relevanceScore(),
+                        index + 1,
+                        rerankRank++));
+                kept = true;
             }
-            results.add(new RerankedChunk(
-                    candidates.get(index).chunk(),
-                    item.relevanceScore(),
-                    index + 1,
-                    rerankRank++));
+            rerankTraces.add(new SearchTrace.RerankCandidate(
+                    chunk.chunkId(), chunk.corpusId(), chunk.chunkIndex(), chunk.text(), chunk.speakers(),
+                    item.relevanceScore(), index + 1, rerankOrder, kept, dropReason));
         }
 
-        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+        long elapsed = elapsedMs(startNanos);
         log.info("混合检索 + rerank 完成：dense={}，keyword={}，融合候选={}，精排入库={}，低于阈值 {} 丢弃，"
                         + "minScore={}，耗时 {} ms",
                 denseCandidates.size(), keywordCandidates.size(), candidates.size(),
-                results.size(), filteredOut, minScore, elapsedMs);
-        return List.copyOf(results);
+                results.size(), filteredOut, minScore, elapsed);
+        SearchTrace trace = new SearchTrace(
+                denseCandidates, keywordCandidates,
+                keywordOutcome.degraded(), keywordOutcome.error(),
+                fusedTraces, rerankTraces, List.copyOf(results),
+                retrievalDefaults.keywordTopK(), retrievalDefaults.rrfK(), elapsed, null);
+        return new SearchOutcome(results, trace);
     }
 
-    private List<RetrievedChunk> keywordSearch(RetrievalRequest request) {
+    private List<SearchTrace.FusedCandidate> toFusedTraces(List<FusedCandidate> candidates) {
+        List<SearchTrace.FusedCandidate> traces = new ArrayList<>(candidates.size());
+        int rank = 1;
+        for (FusedCandidate candidate : candidates) {
+            RetrievedChunk chunk = candidate.chunk();
+            traces.add(new SearchTrace.FusedCandidate(
+                    chunk.chunkId(), chunk.corpusId(), chunk.chunkIndex(), chunk.text(), chunk.speakers(),
+                    candidate.fusionScore(), candidate.denseRank(), candidate.keywordRank(), rank++));
+        }
+        return List.copyOf(traces);
+    }
+
+    private static long elapsedMs(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000;
+    }
+
+    private KeywordOutcome keywordSearch(RetrievalRequest request) {
         try {
             List<RetrievedChunk> candidates = keywordRetriever.search(
                     request.query(),
                     retrievalDefaults.keywordTopK(),
                     request.speakerScopes(),
                     request.speakers());
-            return candidates == null ? List.of() : candidates;
+            return new KeywordOutcome(candidates == null ? List.of() : candidates, false, null);
         } catch (RuntimeException ex) {
             log.warn("关键词召回失败，降级为仅向量召回：{}", ex.getMessage());
-            return List.of();
+            return new KeywordOutcome(List.of(), true, ex.getMessage());
         }
+    }
+
+    private record KeywordOutcome(List<RetrievedChunk> candidates, boolean degraded, String error) {
     }
 
     /**

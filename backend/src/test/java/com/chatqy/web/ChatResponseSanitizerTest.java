@@ -7,6 +7,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
+import com.chatqy.debug.DebugTrace;
 import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.Citation;
 import com.chatqy.generation.TokenUsage;
@@ -54,6 +55,27 @@ class ChatResponseSanitizerTest {
                 1L, "user", "问题 [1] 原样", List.of(),
                 TokenUsage.ZERO, null, null, LocalDateTime.of(2025, 5, 1, 15, 0));
         assertThat(ChatResponseSanitizer.sanitize(userMessage, false).content()).isEqualTo("问题 [1] 原样");
+    }
+
+    @Test
+    void shouldStripDebugTraceForNormalUserButKeepForAdmin() {
+        DebugTrace trace = new DebugTrace(
+                new DebugTrace.RequestInfo("问题", null, List.of(), 0,
+                        10, 0.0, 30, 60, 5, 0.2, 1000, 5),
+                new DebugTrace.RetrievalInfo(List.of(), List.of(), false, null,
+                        List.of(), List.of(), List.of(), List.of(), null, 1),
+                new DebugTrace.PromptInfo("sys", "user", "", 0, 0),
+                new DebugTrace.GenerationInfo("deepseek-chat", 10, 5, 15, 100, true));
+        ChatAnswer answer = new ChatAnswer(
+                "回答", List.of(), new TokenUsage(10, 5, 15), "deepseek-chat", 100L, true, trace);
+        ChatMessageResponse message = new ChatMessageResponse(
+                2L, "assistant", "回答", List.of(), answer.usage(), "deepseek-chat", 100,
+                LocalDateTime.of(2025, 5, 1, 15, 1), trace);
+
+        assertThat(ChatResponseSanitizer.sanitize(answer, false).debugTrace()).isNull();
+        assertThat(ChatResponseSanitizer.sanitize(answer, true).debugTrace()).isEqualTo(trace);
+        assertThat(ChatResponseSanitizer.sanitize(message, false).debugTrace()).isNull();
+        assertThat(ChatResponseSanitizer.sanitize(message, true).debugTrace()).isEqualTo(trace);
     }
 
     @Test

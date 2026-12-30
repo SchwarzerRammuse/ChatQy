@@ -16,6 +16,7 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Repository;
 
+import com.chatqy.debug.DebugTrace;
 import com.chatqy.generation.Citation;
 import com.chatqy.generation.TokenUsage;
 
@@ -40,31 +41,33 @@ public class JdbcConversationRepository implements ConversationRepository {
     private static final String INSERT_ASSISTANT_MESSAGE_SQL = """
             INSERT INTO chat_message (
                 conversation_id, role, content, citations,
-                prompt_tokens, completion_tokens, total_tokens, model, latency_ms
-            ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
+                prompt_tokens, completion_tokens, total_tokens, model, latency_ms, debug_trace
+            ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)
             """;
 
     private static final String SELECT_CONVERSATION_SQL = """
-            SELECT id, user_id, persona_member_id, persona_sender, title, created_at, updated_at
+            SELECT id, user_id, persona_member_id, persona_sender, title,
+                   debug_enabled, created_at, updated_at
             FROM conversation WHERE id = ?
             """;
 
     private static final String SELECT_CONVERSATIONS_BY_USER_SQL = """
-            SELECT id, user_id, persona_member_id, persona_sender, title, created_at, updated_at
+            SELECT id, user_id, persona_member_id, persona_sender, title,
+                   debug_enabled, created_at, updated_at
             FROM conversation WHERE user_id = ?
             ORDER BY updated_at DESC, id DESC
             """;
 
     private static final String SELECT_MESSAGES_SQL = """
             SELECT id, conversation_id, role, content, citations,
-                   prompt_tokens, completion_tokens, total_tokens, model, latency_ms, created_at
+                   prompt_tokens, completion_tokens, total_tokens, model, latency_ms, debug_trace, created_at
             FROM chat_message WHERE conversation_id = ?
             ORDER BY id
             """;
 
     private static final String SELECT_RECENT_MESSAGES_SQL = """
             SELECT id, conversation_id, role, content, citations,
-                   prompt_tokens, completion_tokens, total_tokens, model, latency_ms, created_at
+                   prompt_tokens, completion_tokens, total_tokens, model, latency_ms, debug_trace, created_at
             FROM chat_message WHERE conversation_id = ?
             ORDER BY id DESC LIMIT ?
             """;
@@ -129,6 +132,13 @@ public class JdbcConversationRepository implements ConversationRepository {
     }
 
     @Override
+    public void updateDebugEnabled(long conversationId, boolean enabled) {
+        jdbcTemplate.update(
+                "UPDATE conversation SET debug_enabled = ? WHERE id = ?",
+                enabled ? 1 : 0, conversationId);
+    }
+
+    @Override
     public void deleteConversation(long conversationId) {
         jdbcTemplate.update("DELETE FROM conversation WHERE id = ?", conversationId);
     }
@@ -173,7 +183,21 @@ public class JdbcConversationRepository implements ConversationRepository {
             TokenUsage usage,
             String model,
             long latencyMs) {
+        return insertAssistantMessage(
+                conversationId, content, citations, usage, model, latencyMs, null);
+    }
+
+    @Override
+    public long insertAssistantMessage(
+            long conversationId,
+            String content,
+            List<Citation> citations,
+            TokenUsage usage,
+            String model,
+            long latencyMs,
+            DebugTrace debugTrace) {
         String citationsJson = toJson(citations == null ? List.of() : citations);
+        String debugTraceJson = toDebugTraceJson(debugTrace);
         TokenUsage actualUsage = usage == null ? TokenUsage.ZERO : usage;
         int latency = (int) Math.min(Math.max(latencyMs, 0), Integer.MAX_VALUE);
 
@@ -189,7 +213,8 @@ public class JdbcConversationRepository implements ConversationRepository {
             ps.setInt(i++, actualUsage.completionTokens());
             ps.setInt(i++, actualUsage.totalTokens());
             setString(ps, i++, model);
-            ps.setInt(i, latency);
+            ps.setInt(i++, latency);
+            setString(ps, i, debugTraceJson);
             return ps;
         }, keyHolder);
         return requireKey(keyHolder, "chat_message(assistant)");
@@ -228,11 +253,13 @@ public class JdbcConversationRepository implements ConversationRepository {
                 rs.getString("persona_sender"),
                 rs.getString("title"),
                 rs.getObject("created_at", LocalDateTime.class),
-                rs.getObject("updated_at", LocalDateTime.class));
+                rs.getObject("updated_at", LocalDateTime.class),
+                rs.getBoolean("debug_enabled"));
     }
 
     private static ChatMessageRecord mapMessage(ResultSet rs) throws SQLException {
         String citationsJson = rs.getString("citations");
+        String debugTraceJson = rs.getString("debug_trace");
         Integer latency = rs.getObject("latency_ms") == null ? null : rs.getInt("latency_ms");
         return new ChatMessageRecord(
                 rs.getLong("id"),
@@ -246,7 +273,8 @@ public class JdbcConversationRepository implements ConversationRepository {
                         rs.getInt("total_tokens")),
                 rs.getString("model"),
                 latency,
-                rs.getObject("created_at", LocalDateTime.class));
+                rs.getObject("created_at", LocalDateTime.class),
+                fromDebugTraceJson(debugTraceJson));
     }
 
     private static long requireKey(KeyHolder keyHolder, String table) {
@@ -282,6 +310,28 @@ public class JdbcConversationRepository implements ConversationRepository {
             return values == null ? List.of() : List.of(values);
         } catch (Exception ex) {
             throw new IllegalStateException("解析 chat_message.citations JSON 失败", ex);
+        }
+    }
+
+    private static String toDebugTraceJson(DebugTrace debugTrace) {
+        if (debugTrace == null) {
+            return null;
+        }
+        try {
+            return JsonMapper.shared().writeValueAsString(debugTrace);
+        } catch (Exception ex) {
+            throw new IllegalStateException("序列化调试链路 JSON 失败", ex);
+        }
+    }
+
+    private static DebugTrace fromDebugTraceJson(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            return JsonMapper.shared().readValue(json, DebugTrace.class);
+        } catch (Exception ex) {
+            throw new IllegalStateException("解析 chat_message.debug_trace JSON 失败", ex);
         }
     }
 }

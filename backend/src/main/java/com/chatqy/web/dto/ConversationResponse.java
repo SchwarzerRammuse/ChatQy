@@ -12,7 +12,8 @@ public record ConversationResponse(
         String personaSender,
         String title,
         LocalDateTime createdAt,
-        LocalDateTime updatedAt) {
+        LocalDateTime updatedAt,
+        boolean debugEnabled) {
 
     public static ConversationResponse from(ConversationRecord record) {
         return new ConversationResponse(
@@ -22,6 +23,7 @@ public record ConversationResponse(
                 record.personaSender(),
                 record.title(),
                 record.createdAt(),
-                record.updatedAt());
+                record.updatedAt(),
+                record.debugEnabled());
     }
 }

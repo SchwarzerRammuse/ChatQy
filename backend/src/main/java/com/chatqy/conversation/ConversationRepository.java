@@ -3,6 +3,7 @@ package com.chatqy.conversation;
 import java.util.List;
 import java.util.Optional;
 
+import com.chatqy.debug.DebugTrace;
 import com.chatqy.generation.Citation;
 import com.chatqy.generation.TokenUsage;
 
@@ -24,6 +25,11 @@ public interface ConversationRepository {
         throw new UnsupportedOperationException("updateTitle 未实现");
     }
 
+    /** 更新会话级调试模式开关。 */
+    default void updateDebugEnabled(long conversationId, boolean enabled) {
+        throw new UnsupportedOperationException("updateDebugEnabled 未实现");
+    }
+
     default void deleteConversation(long conversationId) {
         throw new UnsupportedOperationException("deleteConversation 未实现");
     }
@@ -37,6 +43,18 @@ public interface ConversationRepository {
             TokenUsage usage,
             String model,
             long latencyMs);
+
+    /** 带调试链路的助手消息写入；默认实现忽略调试链路，方便旧测试替身兼容。 */
+    default long insertAssistantMessage(
+            long conversationId,
+            String content,
+            List<Citation> citations,
+            TokenUsage usage,
+            String model,
+            long latencyMs,
+            DebugTrace debugTrace) {
+        return insertAssistantMessage(conversationId, content, citations, usage, model, latencyMs);
+    }
 
     List<ChatMessageRecord> listMessages(long conversationId);
 
