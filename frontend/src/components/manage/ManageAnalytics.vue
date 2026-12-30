@@ -173,21 +173,20 @@ onMounted(load)
         <div class="table-scroll">
           <table class="data-table">
             <thead>
-              <tr><th>ID</th><th>用户</th><th>语料</th><th>人设</th><th>标题</th><th>消息</th><th>Token</th><th>更新时间</th><th></th></tr>
+              <tr><th>ID</th><th>用户</th><th>人设</th><th>标题</th><th>消息</th><th>Token</th><th>更新时间</th><th></th></tr>
             </thead>
             <tbody>
               <tr v-for="row in conversations" :key="row.id">
                 <td>{{ row.id }}</td>
                 <td>{{ row.username }}（#{{ row.userId }}）</td>
-                <td>{{ row.corpusName }}（#{{ row.corpusId }}）</td>
-                <td>{{ row.personaSender || '通用' }}</td>
+                <td>{{ row.personaSender || '通用' }}<span v-if="row.personaMemberId" class="muted-text">（#{{ row.personaMemberId }}）</span></td>
                 <td>{{ row.title || '未命名' }}</td>
                 <td>{{ num(row.messageCount) }}</td>
                 <td>{{ num(row.totalTokens) }}</td>
                 <td>{{ time(row.updatedAt) }}</td>
                 <td><button type="button" class="small-button" @click="openMessages(row)">查看消息</button></td>
               </tr>
-              <tr v-if="!conversations.length"><td colspan="9" class="empty-cell">暂无会话</td></tr>
+              <tr v-if="!conversations.length"><td colspan="8" class="empty-cell">暂无会话</td></tr>
             </tbody>
           </table>
         </div>

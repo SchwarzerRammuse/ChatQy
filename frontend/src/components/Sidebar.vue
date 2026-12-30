@@ -85,7 +85,7 @@ function initial(name) {
             <span v-if="item.personaSender">{{ item.personaSender }}</span>
             <span v-else>通用群聊</span>
             <span>·</span>
-            <span>语料 #{{ item.corpusId }}</span>
+            <span>全库知识库</span>
           </div>
         </div>
         <div class="conversation-time">{{ formatTime(item.updatedAt) }}</div>

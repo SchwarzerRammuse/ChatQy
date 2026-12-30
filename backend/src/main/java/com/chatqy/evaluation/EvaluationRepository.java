@@ -27,24 +27,23 @@ public class EvaluationRepository {
     }
 
     @Transactional
-    public long createQuestion(long corpusId, String question, List<Long> expectedChunkIds, Long createdBy) {
-        long questionId = insertQuestion(corpusId, question, createdBy);
+    public long createQuestion(String question, List<Long> expectedChunkIds, Long createdBy) {
+        long questionId = insertQuestion(question, createdBy);
         replaceExpectedChunks(questionId, expectedChunkIds);
         return questionId;
     }
 
-    private long insertQuestion(long corpusId, String question, Long createdBy) {
+    private long insertQuestion(String question, Long createdBy) {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(connection -> {
             PreparedStatement ps = connection.prepareStatement(
-                    "INSERT INTO evaluation_question (corpus_id, question, created_by) VALUES (?, ?, ?)",
+                    "INSERT INTO evaluation_question (question, created_by) VALUES (?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
-            ps.setLong(1, corpusId);
-            ps.setString(2, question);
+            ps.setString(1, question);
             if (createdBy == null) {
-                ps.setNull(3, Types.BIGINT);
+                ps.setNull(2, Types.BIGINT);
             } else {
-                ps.setLong(3, createdBy);
+                ps.setLong(2, createdBy);
             }
             return ps;
         }, keyHolder);
@@ -84,45 +83,29 @@ public class EvaluationRepository {
 
     public Optional<EvaluationQuestionDetail> findQuestion(long questionId) {
         List<EvaluationQuestionDetail> rows = jdbcTemplate.query(
-                "SELECT id, corpus_id, question, created_by, created_at, updated_at "
+                "SELECT id, question, created_by, created_at, updated_at "
                         + "FROM evaluation_question WHERE id = ?",
                 (rs, rowNum) -> mapQuestion(rs),
                 questionId);
         return rows.stream().findFirst().map(this::withExpected);
     }
 
-    public List<EvaluationQuestionDetail> listQuestions(Long corpusId) {
-        List<EvaluationQuestionDetail> base;
-        if (corpusId == null) {
-            base = jdbcTemplate.query(
-                    "SELECT id, corpus_id, question, created_by, created_at, updated_at "
-                            + "FROM evaluation_question ORDER BY id DESC",
-                    (rs, rowNum) -> mapQuestion(rs));
-        } else {
-            base = jdbcTemplate.query(
-                    "SELECT id, corpus_id, question, created_by, created_at, updated_at "
-                            + "FROM evaluation_question WHERE corpus_id = ? ORDER BY id DESC",
-                    (rs, rowNum) -> mapQuestion(rs),
-                    corpusId);
-        }
+    public List<EvaluationQuestionDetail> listQuestions() {
+        List<EvaluationQuestionDetail> base = jdbcTemplate.query(
+                "SELECT id, question, created_by, created_at, updated_at "
+                        + "FROM evaluation_question ORDER BY id DESC",
+                (rs, rowNum) -> mapQuestion(rs));
         return base.stream().map(this::withExpected).toList();
     }
 
-    public long countQuestions(Long corpusId) {
-        Long count;
-        if (corpusId == null) {
-            count = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM evaluation_question", Long.class);
-        } else {
-            count = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(*) FROM evaluation_question WHERE corpus_id = ?", Long.class, corpusId);
-        }
+    public long countQuestions() {
+        Long count = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM evaluation_question", Long.class);
         return count == null ? 0L : count;
     }
 
     public long insertRun(
             String batchId,
             long questionId,
-            long corpusId,
             Long ranBy,
             String paramsJson,
             String metricsJson,
@@ -131,21 +114,20 @@ public class EvaluationRepository {
         jdbcTemplate.update(connection -> {
             PreparedStatement ps = connection.prepareStatement("""
                     INSERT INTO evaluation_run (
-                        batch_id, question_id, corpus_id, ran_by,
+                        batch_id, question_id, ran_by,
                         params_json, metrics_json, retrieved_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     """, Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, batchId);
             ps.setLong(2, questionId);
-            ps.setLong(3, corpusId);
             if (ranBy == null) {
-                ps.setNull(4, Types.BIGINT);
+                ps.setNull(3, Types.BIGINT);
             } else {
-                ps.setLong(4, ranBy);
+                ps.setLong(3, ranBy);
             }
-            ps.setString(5, paramsJson);
-            ps.setString(6, metricsJson);
-            ps.setString(7, retrievedJson);
+            ps.setString(4, paramsJson);
+            ps.setString(5, metricsJson);
+            ps.setString(6, retrievedJson);
             return ps;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -164,7 +146,7 @@ public class EvaluationRepository {
 
     public List<EvaluationRunRow> listRunsByBatch(String batchId) {
         return jdbcTemplate.query("""
-                SELECT id, batch_id, question_id, corpus_id, ran_by,
+                SELECT id, batch_id, question_id, ran_by,
                        params_json, metrics_json, retrieved_json, created_at
                 FROM evaluation_run WHERE batch_id = ? ORDER BY id
                 """, (rs, rowNum) -> mapRun(rs), batchId);
@@ -172,7 +154,7 @@ public class EvaluationRepository {
 
     public List<EvaluationRunRow> listRunsByQuestion(long questionId, int limit) {
         return jdbcTemplate.query("""
-                SELECT id, batch_id, question_id, corpus_id, ran_by,
+                SELECT id, batch_id, question_id, ran_by,
                        params_json, metrics_json, retrieved_json, created_at
                 FROM evaluation_run WHERE question_id = ? ORDER BY id DESC LIMIT ?
                 """, (rs, rowNum) -> mapRun(rs), questionId, Math.max(1, Math.min(limit, 100)));
@@ -186,7 +168,6 @@ public class EvaluationRepository {
     private EvaluationQuestionDetail mapQuestion(ResultSet rs) throws SQLException {
         return new EvaluationQuestionDetail(
                 rs.getLong("id"),
-                rs.getLong("corpus_id"),
                 rs.getString("question"),
                 List.of(),
                 rs.getObject("created_by") == null ? null : rs.getLong("created_by"),
@@ -200,7 +181,7 @@ public class EvaluationRepository {
                 (rs, rowNum) -> rs.getLong("chunk_id"),
                 base.id());
         return new EvaluationQuestionDetail(
-                base.id(), base.corpusId(), base.question(), expected,
+                base.id(), base.question(), expected,
                 base.createdBy(), base.createdAt(), base.updatedAt());
     }
 
@@ -209,7 +190,6 @@ public class EvaluationRepository {
                 rs.getLong("id"),
                 rs.getString("batch_id"),
                 rs.getLong("question_id"),
-                rs.getLong("corpus_id"),
                 rs.getObject("ran_by") == null ? null : rs.getLong("ran_by"),
                 rs.getString("params_json"),
                 rs.getString("metrics_json"),

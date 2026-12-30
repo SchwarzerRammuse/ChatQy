@@ -13,9 +13,8 @@ import {
   getConversation,
   getMe,
   listConversations,
-  listCorpora,
+  listMembers,
   listMessages,
-  listSpeakers,
   renameConversation,
   setAuthToken,
   setUnauthorizedHandler,
@@ -23,16 +22,13 @@ import {
 } from './api/chat.js'
 
 const USER_KEY = 'chatqy_auth_user'
-const CORPUS_ID_KEY = 'chatqy_corpus_id'
 
 const currentUser = ref(null)
 const authChecking = ref(true)
 const view = ref('chat')
 
 const conversations = ref([])
-const corpora = ref([])
-const speakers = ref([])
-const loadingSpeakers = ref(false)
+const members = ref([])
 const activeConversationId = ref(null)
 const activeConversation = ref(null)
 const messages = ref([])
@@ -45,7 +41,6 @@ const showNewConversation = ref(false)
 const creatingConversation = ref(false)
 const createError = ref('')
 const toast = ref('')
-const savedCorpusId = ref(localStorage.getItem(CORPUS_ID_KEY) || '')
 
 let selectionSeq = 0
 let streamController = null
@@ -97,18 +92,15 @@ async function handleAuthenticated(session) {
   currentUser.value = session.user
   localStorage.setItem(USER_KEY, JSON.stringify(session.user))
   view.value = 'chat'
-  await Promise.all([loadConversations(), loadCorpora()])
+  await Promise.all([loadConversations(), loadMembers()])
 }
 
-async function loadCorpora() {
+async function loadMembers() {
   try {
-    const list = await listCorpora()
-    corpora.value = Array.isArray(list) ? list : []
-    if (savedCorpusId.value && !corpora.value.some((c) => String(c.id) === String(savedCorpusId.value))) {
-      savedCorpusId.value = ''
-    }
+    const list = await listMembers()
+    members.value = Array.isArray(list) ? list : []
   } catch {
-    corpora.value = []
+    members.value = []
   }
 }
 
@@ -157,26 +149,10 @@ async function selectConversation(conversationId) {
   }
 }
 
-async function loadSpeakers(corpusId) {
-  if (!corpusId) {
-    speakers.value = []
-    return
-  }
-  loadingSpeakers.value = true
-  speakers.value = []
-  try {
-    const list = await listSpeakers(corpusId)
-    speakers.value = Array.isArray(list) ? list : []
-  } catch {
-    speakers.value = []
-  } finally {
-    loadingSpeakers.value = false
-  }
-}
-
 function openNewConversation() {
   if (isStreaming.value) return
   createError.value = ''
+  loadMembers()
   showNewConversation.value = true
 }
 
@@ -185,8 +161,6 @@ async function handleCreateConversation(payload) {
   createError.value = ''
   try {
     const created = await createConversation(payload)
-    savedCorpusId.value = String(payload.corpusId)
-    localStorage.setItem(CORPUS_ID_KEY, savedCorpusId.value)
     showNewConversation.value = false
     await loadConversations({ keepActive: false, autoSelect: false })
     activeConversationId.value = null
@@ -358,14 +332,8 @@ function handleGoManage() {
 
 function handleBackToChat() {
   view.value = 'chat'
-  loadCorpora()
+  loadMembers()
   loadConversations({ keepActive: Boolean(activeConversationId.value), autoSelect: !activeConversationId.value })
-}
-
-function corpusDisplayName(conversation) {
-  if (!conversation?.corpusId) return ''
-  const corpus = corpora.value.find((item) => item.id === conversation.corpusId)
-  return corpus ? corpus.name : `语料 #${conversation.corpusId}`
 }
 
 onMounted(async () => {
@@ -374,7 +342,7 @@ onMounted(async () => {
       const user = await getMe()
       currentUser.value = user
       localStorage.setItem(USER_KEY, JSON.stringify(user))
-      await Promise.all([loadConversations(), loadCorpora()])
+      await Promise.all([loadConversations(), loadMembers()])
     } catch {
       setAuthToken('')
       localStorage.removeItem(USER_KEY)
@@ -417,7 +385,6 @@ onMounted(async () => {
       <ChatPanel
         v-if="activeConversation"
         :conversation="activeConversation"
-        :corpus-name="corpusDisplayName(activeConversation)"
         :messages="messages"
         :streaming="isStreaming"
         :loading="loadingMessages"
@@ -433,8 +400,8 @@ onMounted(async () => {
           <div class="welcome-badge">ChatQy · RAG Chat</div>
           <h1>把群聊记录变成可以对话的知识库</h1>
           <p>
-            选择左侧某个会话继续聊天，或新建一个会话，挑选语料库和虚拟群友，
-            体验带引用、流式输出的群聊 RAG 问答。
+            选择左侧某个会话继续聊天，或新建一个会话，挑选一个虚拟群友（或直接通用问答），
+            体验带引用、流式输出的全库群聊 RAG 问答。
           </p>
           <div class="welcome-points">
             <div><span>01</span> 向量召回 + rerank 精排</div>
@@ -445,7 +412,7 @@ onMounted(async () => {
             新建会话，开始聊天
           </button>
           <p class="welcome-note">
-            登录会话与聊天记录按当前账号隔离；可用语料由管理员在管理后台上传导入。
+            登录会话与聊天记录按当前账号隔离；全部语料统一检索，管理员可在管理后台维护群友与发言人昵称映射。
           </p>
         </div>
       </section>
@@ -453,14 +420,10 @@ onMounted(async () => {
 
     <NewConversationModal
       :visible="showNewConversation"
-      :corpora="corpora"
-      :speakers="speakers"
-      :loading-speakers="loadingSpeakers"
-      :default-corpus-id="savedCorpusId"
+      :members="members"
       :loading="creatingConversation"
       :error="createError"
       @close="showNewConversation = false"
-      @load-speakers="loadSpeakers"
       @submit="handleCreateConversation"
     />
 

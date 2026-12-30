@@ -71,7 +71,7 @@ public class ConversationController {
             @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
             @Valid @RequestBody CreateConversationRequest request) {
         long conversationId = chatService.createConversation(
-                currentUser.id(), request.corpusId(), request.personaSender(), request.title());
+                currentUser.id(), request.personaMemberId(), request.title());
         return ConversationResponse.from(chatService.getConversation(conversationId));
     }
 

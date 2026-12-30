@@ -9,7 +9,7 @@ import com.chatqy.generation.TokenUsage;
 /** 会话与聊天记录持久化接口。 */
 public interface ConversationRepository {
 
-    long createConversation(long userId, long corpusId, String personaSender, String title);
+    long createConversation(long userId, Long personaMemberId, String personaSender, String title);
 
     Optional<ConversationRecord> findConversation(long conversationId);
 

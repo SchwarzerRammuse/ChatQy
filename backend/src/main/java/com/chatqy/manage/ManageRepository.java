@@ -125,6 +125,19 @@ public class ManageRepository {
                 corpusId, safeLimit);
     }
 
+    /** 检查给定 chunkId 是否全部存在（全库范围，用于评测期望切片）。 */
+    public boolean chunksExist(List<Long> chunkIds) {
+        if (chunkIds == null || chunkIds.isEmpty()) {
+            return true;
+        }
+        List<Long> distinct = chunkIds.stream().distinct().toList();
+        String placeholders = String.join(",", distinct.stream().map(id -> "?").toList());
+        Long count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM chunk WHERE id IN (" + placeholders + ")",
+                Long.class, distinct.toArray());
+        return count != null && count == distinct.size();
+    }
+
     /** 检查给定 chunkId 是否全部存在且都属于指定语料。 */
     public boolean chunksBelongToCorpus(long corpusId, List<Long> chunkIds) {
         if (chunkIds == null || chunkIds.isEmpty()) {

@@ -160,12 +160,8 @@ export function listMessages(conversationId) {
   return requestJson(`/api/conversations/${encodeURIComponent(conversationId)}/messages`)
 }
 
-export function listCorpora() {
-  return requestJson('/api/corpora')
-}
-
-export function listSpeakers(corpusId) {
-  return requestJson(`/api/corpora/${encodeURIComponent(corpusId)}/speakers`)
+export function listMembers() {
+  return requestJson('/api/members')
 }
 
 /**
@@ -365,11 +361,48 @@ export function manageDeleteConversationConfig(conversationId, key) {
   )
 }
 
+// ---------- Manage: members / speaker mappings ----------
+
+export function manageListMembers() {
+  return requestJson('/api/manage/members')
+}
+
+export function manageCreateMember(payload) {
+  return requestJson('/api/manage/members', { method: 'POST', body: payload })
+}
+
+export function manageRenameMember(memberId, payload) {
+  return requestJson(`/api/manage/members/${encodeURIComponent(memberId)}`, {
+    method: 'PUT',
+    body: payload,
+  })
+}
+
+export function manageDeleteMember(memberId) {
+  return requestJson(`/api/manage/members/${encodeURIComponent(memberId)}`, { method: 'DELETE' })
+}
+
+export function manageListSpeakerRows(corpusId) {
+  const query = corpusId ? `?corpusId=${encodeURIComponent(corpusId)}` : ''
+  return requestJson(`/api/manage/members/speakers${query}`)
+}
+
+export function manageMapSpeaker(payload) {
+  return requestJson('/api/manage/members/mappings', { method: 'PUT', body: payload })
+}
+
+export function manageUnmapSpeaker(corpusId, speaker) {
+  const params = new URLSearchParams({
+    corpusId: String(corpusId),
+    speaker,
+  })
+  return requestJson(`/api/manage/members/mappings?${params.toString()}`, { method: 'DELETE' })
+}
+
 // ---------- Manage: evaluation ----------
 
-export function manageListQuestions(corpusId) {
-  const query = corpusId ? `?corpusId=${encodeURIComponent(corpusId)}` : ''
-  return requestJson(`/api/manage/evaluation/questions${query}`)
+export function manageListQuestions() {
+  return requestJson('/api/manage/evaluation/questions')
 }
 
 export function manageCreateQuestion(payload) {

@@ -21,16 +21,17 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 /**
- * 核心 RAG 回答服务：召回 -> rerank -> 组装上下文 -> 调 LLM 生成带引用的回答。
+ * 核心 RAG 回答服务：全库召回 -> rerank -> 组装上下文 -> 调 LLM 生成带引用的回答。
  *
- * <p>没有命中可用上下文时直接返回兜底文案，不调用大模型，避免无依据生成。</p>
+ * <p>没有命中可用上下文时直接返回兜底文案，不调用大模型，避免无依据生成。人设只影响 system prompt 口吻，
+ * 不限制检索范围。</p>
  */
 @Service
 public class ChatGenerationService implements AnswerGenerator {
 
     private static final Logger log = LoggerFactory.getLogger(ChatGenerationService.class);
 
-    public static final String NO_ANSWER_TEXT = "没有在当前语料中找到与这个问题相关的聊天记录，暂时无法回答。";
+    public static final String NO_ANSWER_TEXT = "没有在当前知识库中找到与这个问题相关的聊天记录，暂时无法回答。";
 
     private static final String BASE_SYSTEM_PROMPT = """
             你是 ChatQy 群聊知识库助手。请只依据用户提供的【参考资料】回答：
@@ -57,21 +58,20 @@ public class ChatGenerationService implements AnswerGenerator {
     }
 
     @Override
-    public ChatAnswer answer(long corpusId, String question) {
-        return answer(corpusId, null, question, null);
+    public ChatAnswer answer(String question) {
+        return answer(null, question, null);
     }
 
     @Override
-    public ChatAnswer answer(
-            long corpusId, String personaSender, String question, GenerationParams params) {
-        validateQuestion(corpusId, question);
+    public ChatAnswer answer(String personaSender, String question, GenerationParams params) {
+        validateQuestion(question);
         String trimmedQuestion = question.trim();
-        PreparedPrompt prepared = prepare(corpusId, trimmedQuestion, personaSender, params);
+        PreparedPrompt prepared = prepare(trimmedQuestion, personaSender, params);
 
         BuiltContext context = prepared.context();
         if (context.citations().isEmpty()) {
             long elapsedMs = elapsedMillis(prepared.startNanos());
-            log.info("没有可用上下文，返回兜底回答：corpusId={}，耗时 {} ms", corpusId, elapsedMs);
+            log.info("没有可用上下文，返回兜底回答：耗时 {} ms", elapsedMs);
             return new ChatAnswer(NO_ANSWER_TEXT, List.of(), TokenUsage.ZERO, "none", elapsedMs, false);
         }
 
@@ -84,7 +84,7 @@ public class ChatGenerationService implements AnswerGenerator {
                     .chatResponse();
         } catch (RuntimeException ex) {
             throw new ChatGenerationException(
-                    "大模型调用失败，corpusId=" + corpusId + "，问题长度=" + trimmedQuestion.length(), ex);
+                    "大模型调用失败，问题长度=" + trimmedQuestion.length(), ex);
         }
 
         String answerText = extractAnswer(response);
@@ -92,28 +92,27 @@ public class ChatGenerationService implements AnswerGenerator {
                 extractUsage(response), prepared.systemPrompt(), prepared.userPrompt(), answerText);
         String model = extractModel(response, "unknown");
         long elapsedMs = elapsedMillis(prepared.startNanos());
-        log.info("RAG 回答完成：corpusId={}，persona={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
-                corpusId, safePersona(personaSender), context.citations().size(),
+        log.info("RAG 回答完成：persona={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
+                safePersona(personaSender), context.citations().size(),
                 usage.promptTokens(), usage.completionTokens(), elapsedMs);
         return new ChatAnswer(answerText, context.citations(), usage, model, elapsedMs, true);
     }
 
     @Override
-    public Flux<ChatStreamEvent> stream(long corpusId, String question) {
-        return stream(corpusId, null, question, null);
+    public Flux<ChatStreamEvent> stream(String question) {
+        return stream(null, question, null);
     }
 
     @Override
-    public Flux<ChatStreamEvent> stream(
-            long corpusId, String personaSender, String question, GenerationParams params) {
-        validateQuestion(corpusId, question);
+    public Flux<ChatStreamEvent> stream(String personaSender, String question, GenerationParams params) {
+        validateQuestion(question);
         String trimmedQuestion = question.trim();
-        PreparedPrompt prepared = prepare(corpusId, trimmedQuestion, personaSender, params);
+        PreparedPrompt prepared = prepare(trimmedQuestion, personaSender, params);
         BuiltContext context = prepared.context();
 
         if (context.citations().isEmpty()) {
             long elapsedMs = elapsedMillis(prepared.startNanos());
-            log.info("没有可用上下文，返回流式兜底回答：corpusId={}，耗时 {} ms", corpusId, elapsedMs);
+            log.info("没有可用上下文，返回流式兜底回答：耗时 {} ms", elapsedMs);
             ChatAnswer fallback = new ChatAnswer(
                     NO_ANSWER_TEXT, List.of(), TokenUsage.ZERO, "none", elapsedMs, false);
             return Flux.just(
@@ -152,8 +151,7 @@ public class ChatGenerationService implements AnswerGenerator {
                     .onErrorMap(
                             ex -> !(ex instanceof ChatGenerationException),
                             ex -> new ChatGenerationException(
-                                    "流式大模型调用失败，corpusId=" + corpusId
-                                            + "，问题长度=" + trimmedQuestion.length(),
+                                    "流式大模型调用失败，问题长度=" + trimmedQuestion.length(),
                                     ex));
 
             Mono<ChatStreamEvent> done = Mono.defer(() -> {
@@ -166,8 +164,8 @@ public class ChatGenerationService implements AnswerGenerator {
                         usageRef.get(), prepared.systemPrompt(), prepared.userPrompt(), answerText);
                 ChatAnswer answer = new ChatAnswer(
                         answerText, context.citations(), usage, modelRef.get(), elapsedMs, true);
-                log.info("RAG 流式回答完成：corpusId={}，persona={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
-                        corpusId, safePersona(personaSender), context.citations().size(),
+                log.info("RAG 流式回答完成：persona={}，引用 {} 条，promptTokens={}，completionTokens={}，耗时 {} ms",
+                        safePersona(personaSender), context.citations().size(),
                         usage.promptTokens(), usage.completionTokens(), elapsedMs);
                 return Mono.just(new ChatStreamEvent.Done(answer));
             });
@@ -176,17 +174,15 @@ public class ChatGenerationService implements AnswerGenerator {
         });
     }
 
-    private PreparedPrompt prepare(
-            long corpusId, String question, String personaSender, GenerationParams params) {
+    private PreparedPrompt prepare(String question, String personaSender, GenerationParams params) {
         long startNanos = System.nanoTime();
         List<RerankedChunk> chunks;
         BuiltContext context;
         if (params == null) {
-            chunks = searchService.search(corpusId, question);
+            chunks = searchService.search(question);
             context = contextBuilder.build(chunks);
         } else {
             RetrievalRequest coarseRequest = new RetrievalRequest(
-                    corpusId,
                     question,
                     params.candidateTopK(),
                     params.similarityThreshold(),
@@ -201,10 +197,7 @@ public class ChatGenerationService implements AnswerGenerator {
         return new PreparedPrompt(context, systemPrompt, userPrompt, startNanos);
     }
 
-    private static void validateQuestion(long corpusId, String question) {
-        if (corpusId <= 0) {
-            throw new IllegalArgumentException("corpusId 必须大于 0");
-        }
+    private static void validateQuestion(String question) {
         if (question == null || question.isBlank()) {
             throw new IllegalArgumentException("question 不能为空");
         }

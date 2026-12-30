@@ -4,7 +4,6 @@ import MessageBubble from './MessageBubble.vue'
 
 const props = defineProps({
   conversation: { type: Object, required: true },
-  corpusName: { type: String, default: '' },
   messages: { type: Array, default: () => [] },
   streaming: { type: Boolean, default: false },
   loading: { type: Boolean, default: false },
@@ -73,7 +72,7 @@ function onKeydown(event) {
       <div class="chat-header-main">
         <h1>{{ conversation.title || '新会话' }}</h1>
         <div class="chat-header-tags">
-          <span class="tag">{{ corpusName || `语料 #${conversation.corpusId}` }}</span>
+          <span class="tag">全库知识库</span>
           <span v-if="conversation.personaSender" class="tag persona-tag">
             模拟群友：{{ conversation.personaSender }}
           </span>
@@ -162,7 +161,7 @@ function onKeydown(event) {
           </svg>
         </button>
       </div>
-      <p class="composer-tip">回答仅依据所选语料的聊天记录生成；点开引用可核对原文与检索分数。</p>
+      <p class="composer-tip">回答依据全部已入库语料的聊天记录生成；点开引用可核对原文与检索分数。</p>
     </footer>
   </section>
 </template>

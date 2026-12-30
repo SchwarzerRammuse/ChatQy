@@ -11,7 +11,6 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -25,10 +24,8 @@ import com.chatqy.evaluation.QuestionResult;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
-import jakarta.validation.constraints.NotNull;
-import jakarta.validation.constraints.Positive;
 
-/** 管理端测试集评测接口。 */
+/** 管理端测试集评测接口（全库检索评测，不再绑定语料）。 */
 @RestController
 @RequestMapping("/api/manage/evaluation")
 public class ManageEvaluationController {
@@ -40,8 +37,8 @@ public class ManageEvaluationController {
     }
 
     @GetMapping("/questions")
-    public List<EvaluationQuestionDetail> listQuestions(@RequestParam(required = false) Long corpusId) {
-        return evaluationService.listQuestions(corpusId);
+    public List<EvaluationQuestionDetail> listQuestions() {
+        return evaluationService.listQuestions();
     }
 
     @PostMapping("/questions")
@@ -50,7 +47,7 @@ public class ManageEvaluationController {
             @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
             @Valid @RequestBody CreateQuestionRequest request) {
         return evaluationService.createQuestion(
-                request.corpusId(), request.question(), request.expectedChunkIds(), currentUser.id());
+                request.question(), request.expectedChunkIds(), currentUser.id());
     }
 
     @PutMapping("/questions/{questionId}")
@@ -79,8 +76,7 @@ public class ManageEvaluationController {
             @RequestAttribute(CurrentUser.REQUEST_ATTRIBUTE) CurrentUser currentUser,
             @RequestBody(required = false) RunBatchRequest request) {
         List<Long> questionIds = request == null ? null : request.questionIds();
-        Long corpusId = request == null ? null : request.corpusId();
-        return evaluationService.runQuestions(questionIds, corpusId, currentUser.id());
+        return evaluationService.runQuestions(questionIds, currentUser.id());
     }
 
     @GetMapping("/latest")
@@ -89,7 +85,6 @@ public class ManageEvaluationController {
     }
 
     public record CreateQuestionRequest(
-            @NotNull @Positive Long corpusId,
             @NotBlank String question,
             @NotEmpty List<Long> expectedChunkIds) {
     }
@@ -99,6 +94,6 @@ public class ManageEvaluationController {
             @NotEmpty List<Long> expectedChunkIds) {
     }
 
-    public record RunBatchRequest(List<Long> questionIds, Long corpusId) {
+    public record RunBatchRequest(List<Long> questionIds) {
     }
 }

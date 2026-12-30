@@ -17,6 +17,8 @@ import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.ChatStreamEvent;
 import com.chatqy.generation.Citation;
 import com.chatqy.generation.TokenUsage;
+import com.chatqy.member.GroupMember;
+import com.chatqy.member.MemberLookup;
 
 import reactor.core.publisher.Flux;
 
@@ -33,16 +35,27 @@ class ConversationChatServiceTest {
             1500L,
             true);
 
-    @Test
-    void shouldCreateConversationAndUseFirstQuestionAsTitle() {
-        InMemoryConversationRepository repository = new InMemoryConversationRepository();
-        ConversationChatService service = new ConversationChatService(repository, new FakeAnswerGenerator(SAMPLE_ANSWER));
+    private static final long ZHANG_SAN_MEMBER_ID = 11L;
 
-        long id = service.createConversation(5L, 7L, "张三", "   ");
+    private static MemberLookup memberLookup() {
+        LocalDateTime now = LocalDateTime.of(2025, 1, 1, 0, 0);
+        return id -> id == ZHANG_SAN_MEMBER_ID
+                ? Optional.of(new GroupMember(ZHANG_SAN_MEMBER_ID, "张三", now, now))
+                : Optional.empty();
+    }
+
+    @Test
+    void shouldCreateConversationFromMappedMemberAndUseFirstQuestionAsTitle() {
+        InMemoryConversationRepository repository = new InMemoryConversationRepository();
+        ConversationChatService service = new ConversationChatService(
+                repository, new FakeAnswerGenerator(SAMPLE_ANSWER),
+                id -> com.chatqy.runtime.EffectiveParams.defaults(), memberLookup());
+
+        long id = service.createConversation(5L, ZHANG_SAN_MEMBER_ID, "   ");
 
         ConversationRecord conversation = service.getConversation(id);
         assertThat(conversation.userId()).isEqualTo(5L);
-        assertThat(conversation.corpusId()).isEqualTo(7L);
+        assertThat(conversation.personaMemberId()).isEqualTo(ZHANG_SAN_MEMBER_ID);
         assertThat(conversation.personaSender()).isEqualTo("张三");
         assertThat(conversation.title()).isNull();
 
@@ -53,15 +66,32 @@ class ConversationChatServiceTest {
     }
 
     @Test
+    void shouldAllowGenericConversationWithoutPersonaMember() {
+        InMemoryConversationRepository repository = new InMemoryConversationRepository();
+        ConversationChatService service = new ConversationChatService(
+                repository, new FakeAnswerGenerator(SAMPLE_ANSWER),
+                id -> com.chatqy.runtime.EffectiveParams.defaults(), memberLookup());
+
+        long id = service.createConversation(5L, null, "通用会话");
+
+        ConversationRecord conversation = service.getConversation(id);
+        assertThat(conversation.personaMemberId()).isNull();
+        assertThat(conversation.personaSender()).isNull();
+        assertThat(conversation.title()).isEqualTo("通用会话");
+    }
+
+    @Test
     void shouldPersistUserMessageBeforeAnswerAndAssistantMessageAfterAnswer() {
         InMemoryConversationRepository repository = new InMemoryConversationRepository();
-        long conversationId = repository.createConversation(5L, 7L, "张三", null);
+        long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
         FakeAnswerGenerator generator = new FakeAnswerGenerator(SAMPLE_ANSWER);
-        ConversationChatService service = new ConversationChatService(repository, generator);
+        ConversationChatService service = new ConversationChatService(
+                repository, generator,
+                id -> com.chatqy.runtime.EffectiveParams.defaults(), memberLookup());
 
         ChatExchange exchange = service.ask(conversationId, " 周末去哪喝茶？ ");
 
-        assertThat(generator.lastCorpusId).isEqualTo(7L);
+        assertThat(generator.lastPersona).isEqualTo("张三");
         assertThat(generator.lastQuestion).isEqualTo("周末去哪喝茶？");
         assertThat(exchange.conversationId()).isEqualTo(conversationId);
         assertThat(exchange.userMessageId()).isPositive();
@@ -87,13 +117,15 @@ class ConversationChatServiceTest {
     @Test
     void shouldPersistAssistantMessageWhenStreamCompletes() {
         InMemoryConversationRepository repository = new InMemoryConversationRepository();
-        long conversationId = repository.createConversation(5L, 7L, "张三", "已有标题");
+        long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", "已有标题");
         FakeAnswerGenerator generator = new FakeAnswerGenerator(SAMPLE_ANSWER);
         generator.streamEvents = List.of(
                 new ChatStreamEvent.Delta("周末去"),
                 new ChatStreamEvent.Delta("人民公园喝茶 [1]。"),
                 new ChatStreamEvent.Done(SAMPLE_ANSWER));
-        ConversationChatService service = new ConversationChatService(repository, generator);
+        ConversationChatService service = new ConversationChatService(
+                repository, generator,
+                id -> com.chatqy.runtime.EffectiveParams.defaults(), memberLookup());
 
         List<ConversationStreamEvent> events = service.stream(conversationId, "周末去哪喝茶？")
                 .collectList().block();
@@ -119,10 +151,12 @@ class ConversationChatServiceTest {
     @Test
     void shouldNotPersistAssistantMessageWhenStreamFails() {
         InMemoryConversationRepository repository = new InMemoryConversationRepository();
-        long conversationId = repository.createConversation(5L, 7L, "张三", null);
+        long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
         FakeAnswerGenerator generator = new FakeAnswerGenerator(SAMPLE_ANSWER);
         generator.streamFailure = new IllegalStateException("模拟流式失败");
-        ConversationChatService service = new ConversationChatService(repository, generator);
+        ConversationChatService service = new ConversationChatService(
+                repository, generator,
+                id -> com.chatqy.runtime.EffectiveParams.defaults(), memberLookup());
 
         assertThatThrownBy(() -> service.stream(conversationId, "周末去哪喝茶？").collectList().block())
                 .isInstanceOf(IllegalStateException.class)
@@ -135,14 +169,19 @@ class ConversationChatServiceTest {
     }
 
     @Test
-    void shouldValidateArgumentsAndConversationExistence() {
+    void shouldValidateArgumentsMemberMappingAndConversationExistence() {
         InMemoryConversationRepository repository = new InMemoryConversationRepository();
-        ConversationChatService service = new ConversationChatService(repository, new FakeAnswerGenerator(SAMPLE_ANSWER));
+        ConversationChatService service = new ConversationChatService(
+                repository, new FakeAnswerGenerator(SAMPLE_ANSWER),
+                id -> com.chatqy.runtime.EffectiveParams.defaults(), memberLookup());
 
-        assertThatThrownBy(() -> service.createConversation(0L, 7L, "张三", "标题"))
+        assertThatThrownBy(() -> service.createConversation(0L, ZHANG_SAN_MEMBER_ID, "标题"))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> service.createConversation(5L, 0L, "张三", "标题"))
+        assertThatThrownBy(() -> service.createConversation(5L, 0L, "标题"))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.createConversation(5L, 99L, "标题"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("群友不存在或尚未映射");
         assertThatThrownBy(() -> service.ask(999L, "问题"))
                 .isInstanceOf(ConversationNotFoundException.class)
                 .hasMessageContaining("999");
@@ -155,12 +194,12 @@ class ConversationChatServiceTest {
     @Test
     void shouldPassPersonaAndEffectiveParamsAndEnforceOwnershipAndQuota() {
         InMemoryConversationRepository repository = new InMemoryConversationRepository();
-        long conversationId = repository.createConversation(5L, 7L, "张三", null);
+        long conversationId = repository.createConversation(5L, ZHANG_SAN_MEMBER_ID, "张三", null);
         FakeAnswerGenerator generator = new FakeAnswerGenerator(SAMPLE_ANSWER);
         com.chatqy.runtime.EffectiveParams customParams = new com.chatqy.runtime.EffectiveParams(
                 12, 0.25, 3, 800, 4, 0, 0);
         ConversationChatService service = new ConversationChatService(
-                repository, generator, id -> customParams);
+                repository, generator, id -> customParams, memberLookup());
 
         ChatExchange exchange = service.askForUser(conversationId, 5L, "周末去哪喝茶？");
         assertThat(exchange.answer()).isEqualTo(SAMPLE_ANSWER);
@@ -178,7 +217,7 @@ class ConversationChatServiceTest {
 
         ConversationChatService renamed = new ConversationChatService(
                 repository, generator, id -> new com.chatqy.runtime.EffectiveParams(
-                12, 0.25, 3, 800, 4, 100, 100));
+                12, 0.25, 3, 800, 4, 100, 100), memberLookup());
         repository.userTokens.put(5L, 100L);
         assertThatThrownBy(() -> renamed.askForUser(conversationId, 5L, "再来一个问题"))
                 .isInstanceOf(TokenQuotaExceededException.class)
@@ -189,8 +228,10 @@ class ConversationChatServiceTest {
     @Test
     void shouldRenameAndDeleteOwnedConversation() {
         InMemoryConversationRepository repository = new InMemoryConversationRepository();
-        ConversationChatService service = new ConversationChatService(repository, new FakeAnswerGenerator(SAMPLE_ANSWER));
-        long conversationId = service.createConversation(5L, 7L, "张三", "旧标题");
+        ConversationChatService service = new ConversationChatService(
+                repository, new FakeAnswerGenerator(SAMPLE_ANSWER),
+                id -> com.chatqy.runtime.EffectiveParams.defaults(), memberLookup());
+        long conversationId = service.createConversation(5L, ZHANG_SAN_MEMBER_ID, "旧标题");
 
         ConversationRecord renamed = service.renameConversation(conversationId, 5L, "  新标题  ");
         assertThat(renamed.title()).isEqualTo("新标题");
@@ -206,7 +247,6 @@ class ConversationChatServiceTest {
     private static class FakeAnswerGenerator implements AnswerGenerator {
 
         private final ChatAnswer answer;
-        long lastCorpusId;
         String lastQuestion;
         String lastPersona;
         com.chatqy.generation.GenerationParams lastParams;
@@ -218,26 +258,23 @@ class ConversationChatServiceTest {
         }
 
         @Override
-        public ChatAnswer answer(long corpusId, String question) {
-            lastCorpusId = corpusId;
+        public ChatAnswer answer(String question) {
             lastQuestion = question;
             return answer;
         }
 
         @Override
         public ChatAnswer answer(
-                long corpusId,
                 String personaSender,
                 String question,
                 com.chatqy.generation.GenerationParams params) {
             lastPersona = personaSender;
             lastParams = params;
-            return answer(corpusId, question);
+            return answer(question);
         }
 
         @Override
-        public Flux<ChatStreamEvent> stream(long corpusId, String question) {
-            lastCorpusId = corpusId;
+        public Flux<ChatStreamEvent> stream(String question) {
             lastQuestion = question;
             if (streamFailure != null) {
                 return Flux.error(streamFailure);
@@ -247,13 +284,12 @@ class ConversationChatServiceTest {
 
         @Override
         public Flux<ChatStreamEvent> stream(
-                long corpusId,
                 String personaSender,
                 String question,
                 com.chatqy.generation.GenerationParams params) {
             lastPersona = personaSender;
             lastParams = params;
-            return stream(corpusId, question);
+            return stream(question);
         }
     }
 
@@ -267,11 +303,11 @@ class ConversationChatServiceTest {
         int touchCalls;
 
         @Override
-        public long createConversation(long userId, long corpusId, String personaSender, String title) {
+        public long createConversation(long userId, Long personaMemberId, String personaSender, String title) {
             long id = ++conversationSeq;
             LocalDateTime now = LocalDateTime.now();
             conversations.put(id, new ConversationRecord(
-                    id, userId, corpusId, personaSender, title, now, now));
+                    id, userId, personaMemberId, personaSender, title, now, now));
             messages.put(id, new ArrayList<>());
             return id;
         }
@@ -294,7 +330,7 @@ class ConversationChatServiceTest {
             ConversationRecord current = conversations.get(conversationId);
             if (current != null) {
                 conversations.put(conversationId, new ConversationRecord(
-                        current.id(), current.userId(), current.corpusId(), current.personaSender(),
+                        current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
                         current.title(), current.createdAt(), LocalDateTime.now()));
             }
         }
@@ -304,7 +340,7 @@ class ConversationChatServiceTest {
             ConversationRecord current = conversations.get(conversationId);
             if (current != null && (current.title() == null || current.title().isBlank())) {
                 conversations.put(conversationId, new ConversationRecord(
-                        current.id(), current.userId(), current.corpusId(), current.personaSender(),
+                        current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
                         title, current.createdAt(), current.updatedAt()));
             }
         }
@@ -314,7 +350,7 @@ class ConversationChatServiceTest {
             ConversationRecord current = conversations.get(conversationId);
             if (current != null) {
                 conversations.put(conversationId, new ConversationRecord(
-                        current.id(), current.userId(), current.corpusId(), current.personaSender(),
+                        current.id(), current.userId(), current.personaMemberId(), current.personaSender(),
                         title, current.createdAt(), LocalDateTime.now()));
             }
         }

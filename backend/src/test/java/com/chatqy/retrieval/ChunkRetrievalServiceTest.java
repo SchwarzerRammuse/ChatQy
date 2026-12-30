@@ -22,7 +22,7 @@ class ChunkRetrievalServiceTest {
     private static final ZoneId CHAT_ZONE = ZoneId.of("Asia/Shanghai");
 
     @Test
-    void shouldBuildDefaultSearchRequestAndMapDocumentsToChunks() {
+    void shouldBuildDefaultSearchRequestAcrossWholeLibraryAndMapDocumentsToChunks() {
         FakeVectorStore vectorStore = new FakeVectorStore();
         LocalDateTime start = LocalDateTime.of(2025, 5, 1, 9, 0);
         vectorStore.documents = List.of(document(
@@ -38,16 +38,13 @@ class ChunkRetrievalServiceTest {
         ChunkRetrievalService service = new ChunkRetrievalService(
                 vectorStore, new RetrievalOptions(10, 0.0));
 
-        List<RetrievedChunk> results = service.search(7L, "  群里周末去哪玩  ");
+        List<RetrievedChunk> results = service.search("  群里周末去哪玩  ");
 
         SearchRequest captured = vectorStore.lastRequest;
         assertThat(captured.getQuery()).isEqualTo("群里周末去哪玩");
         assertThat(captured.getTopK()).isEqualTo(10);
         assertThat(captured.getSimilarityThreshold()).isEqualTo(0.0);
-        Filter.Expression filter = captured.getFilterExpression();
-        assertThat(filter.type()).isEqualTo(ExpressionType.EQ);
-        assertThat(((Filter.Key) filter.left()).key()).isEqualTo("corpus_id");
-        assertThat(((Filter.Value) filter.right()).value()).isEqualTo(7);
+        assertThat(captured.getFilterExpression()).isNull();
 
         assertThat(results).hasSize(1);
         RetrievedChunk chunk = results.get(0);
@@ -64,12 +61,12 @@ class ChunkRetrievalServiceTest {
     }
 
     @Test
-    void shouldApplyExplicitOptionsAndSpeakerFilter() {
+    void shouldApplyExplicitOptionsAndOnlySpeakerFilter() {
         FakeVectorStore vectorStore = new FakeVectorStore();
         ChunkRetrievalService service = new ChunkRetrievalService(
                 vectorStore, new RetrievalOptions(10, 0.0));
         RetrievalRequest request = new RetrievalRequest(
-                7L, "上次谁说的", 5, 0.55, List.of("张三", " 李四 ", "张三"));
+                "上次谁说的", 5, 0.55, List.of("张三", " 李四 ", "张三"));
 
         service.search(request);
 
@@ -79,15 +76,9 @@ class ChunkRetrievalServiceTest {
         assertThat(captured.getSimilarityThreshold()).isEqualTo(0.55);
 
         Filter.Expression filter = captured.getFilterExpression();
-        assertThat(filter.type()).isEqualTo(ExpressionType.AND);
-        Filter.Expression left = (Filter.Expression) filter.left();
-        Filter.Expression right = (Filter.Expression) filter.right();
-        assertThat(left.type()).isEqualTo(ExpressionType.EQ);
-        assertThat(((Filter.Key) left.left()).key()).isEqualTo("corpus_id");
-        assertThat(((Filter.Value) left.right()).value()).isEqualTo(7);
-        assertThat(right.type()).isEqualTo(ExpressionType.IN);
-        assertThat(((Filter.Key) right.left()).key()).isEqualTo("speakers");
-        assertThat(((Filter.Value) right.right()).value()).isEqualTo(List.of("张三", "李四"));
+        assertThat(filter.type()).isEqualTo(ExpressionType.IN);
+        assertThat(((Filter.Key) filter.left()).key()).isEqualTo("speakers");
+        assertThat(((Filter.Value) filter.right()).value()).isEqualTo(List.of("张三", "李四"));
         assertThat(request.speakers()).containsExactly("张三", "李四");
     }
 
@@ -97,7 +88,7 @@ class ChunkRetrievalServiceTest {
         ChunkRetrievalService service = new ChunkRetrievalService(
                 vectorStore, new RetrievalOptions(5, 0.0));
 
-        assertThat(service.search(7L, "没有命中")).isEmpty();
+        assertThat(service.search("没有命中")).isEmpty();
         assertThat(vectorStore.lastRequest).isNotNull();
     }
 
@@ -108,9 +99,9 @@ class ChunkRetrievalServiceTest {
         ChunkRetrievalService service = new ChunkRetrievalService(
                 vectorStore, new RetrievalOptions(5, 0.0));
 
-        assertThatThrownBy(() -> service.search(7L, "测试问题"))
+        assertThatThrownBy(() -> service.search("测试问题"))
                 .isInstanceOf(RetrievalException.class)
-                .hasMessageContaining("corpusId=7")
+                .hasMessageContaining("topK=5")
                 .hasCauseInstanceOf(IllegalStateException.class);
     }
 
@@ -120,15 +111,13 @@ class ChunkRetrievalServiceTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new RetrievalOptions(5, 1.1))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new RetrievalRequest(0, "q", 5, 0.0, List.of()))
+        assertThatThrownBy(() -> new RetrievalRequest("  ", 5, 0.0, List.of()))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new RetrievalRequest(7, "  ", 5, 0.0, List.of()))
+        assertThatThrownBy(() -> new RetrievalRequest("q", 0, 0.0, List.of()))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new RetrievalRequest(7, "q", 0, 0.0, List.of()))
+        assertThatThrownBy(() -> new RetrievalRequest("q", 5, -0.1, List.of()))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new RetrievalRequest(7, "q", 5, -0.1, List.of()))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThat(new RetrievalRequest(7, "q", 5, 0.0, null).speakers()).isEmpty();
+        assertThat(new RetrievalRequest("q", 5, 0.0, null).speakers()).isEmpty();
     }
 
     private static Document document(

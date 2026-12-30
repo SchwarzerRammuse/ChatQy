@@ -21,8 +21,8 @@ import org.springframework.stereotype.Service;
  * 基于 Spring AI VectorStore 的切片向量召回。
  *
  * <p>这里只负责第一阶段的 dense 召回：把问题交给 VectorStore 做 embedding 和 Qdrant 相似度检索，
- * 并把 Qdrant payload 转回业务侧的 RetrievedChunk。
- * 后续的阈值、rerank、token 预算、引用和生成都在上层组合，不塞进这个类。</p>
+ * 并把 Qdrant payload 转回业务侧的 RetrievedChunk。召回默认在整个知识库（所有语料）内进行，
+ * corpus_id 仅保留在 payload 中用于引用来源与语料删除，不再作为过滤条件。</p>
  */
 @Service
 public class ChunkRetrievalService {
@@ -39,46 +39,41 @@ public class ChunkRetrievalService {
         this.defaults = Objects.requireNonNull(defaults, "defaults 不能为空");
     }
 
-    /** 使用全局默认参数检索。 */
-    public List<RetrievedChunk> search(long corpusId, String query) {
-        return search(RetrievalRequest.withDefaults(corpusId, query, defaults));
+    /** 使用全局默认参数在全库检索。 */
+    public List<RetrievedChunk> search(String query) {
+        return search(RetrievalRequest.withDefaults(query, defaults));
     }
 
     public List<RetrievedChunk> search(RetrievalRequest request) {
         Objects.requireNonNull(request, "request 不能为空");
 
-        FilterExpressionBuilder filterBuilder = new FilterExpressionBuilder();
-        FilterExpressionBuilder.Op filter = filterBuilder.eq(
-                "corpus_id", Math.toIntExact(request.corpusId()));
-        if (!request.speakers().isEmpty()) {
-            List<Object> speakerValues = new ArrayList<>(request.speakers());
-            filter = filterBuilder.and(filter, filterBuilder.in("speakers", speakerValues));
-        }
-
-        SearchRequest searchRequest = SearchRequest.builder()
+        SearchRequest.Builder searchBuilder = SearchRequest.builder()
                 .query(request.query())
                 .topK(request.topK())
-                .similarityThreshold(request.similarityThreshold())
-                .filterExpression(filter.build())
-                .build();
+                .similarityThreshold(request.similarityThreshold());
+        if (!request.speakers().isEmpty()) {
+            FilterExpressionBuilder filterBuilder = new FilterExpressionBuilder();
+            List<Object> speakerValues = new ArrayList<>(request.speakers());
+            searchBuilder.filterExpression(
+                    filterBuilder.in("speakers", speakerValues).build());
+        }
 
         List<Document> documents;
         try {
-            documents = vectorStore.similaritySearch(searchRequest);
+            documents = vectorStore.similaritySearch(searchBuilder.build());
         } catch (RuntimeException ex) {
             throw new RetrievalException(
-                    "向量召回失败，corpusId=" + request.corpusId() + "，topK=" + request.topK(), ex);
+                    "全库向量召回失败，topK=" + request.topK(), ex);
         }
         if (documents == null || documents.isEmpty()) {
-            log.info("向量召回无结果：corpusId={}，topK={}", request.corpusId(), request.topK());
+            log.info("全库向量召回无结果：topK={}", request.topK());
             return List.of();
         }
 
         List<RetrievedChunk> results = documents.stream()
                 .map(this::toRetrievedChunk)
                 .toList();
-        log.info("向量召回完成：corpusId={}，topK={}，命中={}",
-                request.corpusId(), request.topK(), results.size());
+        log.info("全库向量召回完成：topK={}，命中={}", request.topK(), results.size());
         return results;
     }
 

@@ -24,7 +24,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class JdbcConversationRepository implements ConversationRepository {
 
     private static final String INSERT_CONVERSATION_SQL = """
-            INSERT INTO conversation (user_id, corpus_id, persona_sender, title)
+            INSERT INTO conversation (user_id, persona_member_id, persona_sender, title)
             VALUES (?, ?, ?, ?)
             """;
 
@@ -43,12 +43,12 @@ public class JdbcConversationRepository implements ConversationRepository {
             """;
 
     private static final String SELECT_CONVERSATION_SQL = """
-            SELECT id, user_id, corpus_id, persona_sender, title, created_at, updated_at
+            SELECT id, user_id, persona_member_id, persona_sender, title, created_at, updated_at
             FROM conversation WHERE id = ?
             """;
 
     private static final String SELECT_CONVERSATIONS_BY_USER_SQL = """
-            SELECT id, user_id, corpus_id, persona_sender, title, created_at, updated_at
+            SELECT id, user_id, persona_member_id, persona_sender, title, created_at, updated_at
             FROM conversation WHERE user_id = ?
             ORDER BY updated_at DESC, id DESC
             """;
@@ -67,13 +67,17 @@ public class JdbcConversationRepository implements ConversationRepository {
     }
 
     @Override
-    public long createConversation(long userId, long corpusId, String personaSender, String title) {
+    public long createConversation(long userId, Long personaMemberId, String personaSender, String title) {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(connection -> {
             PreparedStatement ps = connection.prepareStatement(
                     INSERT_CONVERSATION_SQL, Statement.RETURN_GENERATED_KEYS);
             ps.setLong(1, userId);
-            ps.setLong(2, corpusId);
+            if (personaMemberId == null) {
+                ps.setNull(2, Types.BIGINT);
+            } else {
+                ps.setLong(2, personaMemberId);
+            }
             setString(ps, 3, personaSender);
             setString(ps, 4, title);
             return ps;
@@ -191,10 +195,13 @@ public class JdbcConversationRepository implements ConversationRepository {
     }
 
     private static ConversationRecord mapConversation(ResultSet rs) throws SQLException {
+        Long personaMemberId = rs.getObject("persona_member_id") == null
+                ? null
+                : rs.getLong("persona_member_id");
         return new ConversationRecord(
                 rs.getLong("id"),
                 rs.getLong("user_id"),
-                rs.getLong("corpus_id"),
+                personaMemberId,
                 rs.getString("persona_sender"),
                 rs.getString("title"),
                 rs.getObject("created_at", LocalDateTime.class),

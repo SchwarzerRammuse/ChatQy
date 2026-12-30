@@ -102,13 +102,12 @@ public class AnalyticsRepository {
     public List<AdminConversation> listConversations(int limit) {
         int safeLimit = Math.max(1, Math.min(limit, 500));
         return jdbcTemplate.query("""
-                SELECT c.id, c.user_id, u.username, c.corpus_id, f.name AS corpus_name,
+                SELECT c.id, c.user_id, u.username, c.persona_member_id,
                        c.persona_sender, c.title, c.created_at, c.updated_at,
                        COALESCE(s.message_count, 0) AS message_count,
                        COALESCE(s.total_tokens, 0) AS total_tokens
                 FROM conversation c
                 JOIN app_user u ON u.id = c.user_id
-                JOIN corpus_file f ON f.id = c.corpus_id
                 LEFT JOIN (
                     SELECT conversation_id, COUNT(*) AS message_count,
                            COALESCE(SUM(total_tokens), 0) AS total_tokens
@@ -120,8 +119,7 @@ public class AnalyticsRepository {
                 rs.getLong("id"),
                 rs.getLong("user_id"),
                 rs.getString("username"),
-                rs.getLong("corpus_id"),
-                rs.getString("corpus_name"),
+                rs.getObject("persona_member_id") == null ? null : rs.getLong("persona_member_id"),
                 rs.getString("persona_sender"),
                 rs.getString("title"),
                 rs.getLong("message_count"),

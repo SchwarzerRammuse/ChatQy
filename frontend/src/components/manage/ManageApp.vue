@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import ManageAnalytics from './ManageAnalytics.vue'
 import ManageCorpora from './ManageCorpora.vue'
+import ManageMembers from './ManageMembers.vue'
 import ManageVectors from './ManageVectors.vue'
 import ManageConfigs from './ManageConfigs.vue'
 import ManageEvaluation from './ManageEvaluation.vue'
@@ -16,6 +17,7 @@ const emit = defineEmits(['back', 'logout'])
 const tabs = [
   { key: 'analytics', label: '数据分析', component: ManageAnalytics },
   { key: 'corpora', label: '语料管理', component: ManageCorpora },
+  { key: 'members', label: '群友管理', component: ManageMembers },
   { key: 'vectors', label: '向量管理', component: ManageVectors },
   { key: 'configs', label: '参数管理', component: ManageConfigs },
   { key: 'evaluation', label: '测试评测', component: ManageEvaluation },
@@ -34,7 +36,7 @@ const activeComponent = computed(
         <div class="brand-logo">Q</div>
         <div>
           <div class="brand-title">ChatQy 管理后台</div>
-          <div class="brand-subtitle">语料 · 向量 · 参数 · 评测 · 数据分析</div>
+          <div class="brand-subtitle">语料 · 群友 · 向量 · 参数 · 评测 · 数据分析</div>
         </div>
       </div>
       <div class="manage-header-actions">

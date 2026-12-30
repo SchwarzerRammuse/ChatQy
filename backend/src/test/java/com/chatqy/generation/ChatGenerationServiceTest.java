@@ -53,7 +53,7 @@ class ChatGenerationServiceTest {
         chatModel.response = response("周末去人民公园喝茶吧，下午三点在湖边集合 [1]。", 120, 25, 145);
         ChatGenerationService service = generationService(searchService, chatModel);
 
-        ChatAnswer answer = service.answer(7L, "周末去哪喝茶？");
+        ChatAnswer answer = service.answer("周末去哪喝茶？");
 
         assertThat(answer.answered()).isTrue();
         assertThat(answer.answer()).isEqualTo("周末去人民公园喝茶吧，下午三点在湖边集合 [1]。");
@@ -89,7 +89,7 @@ class ChatGenerationServiceTest {
         FakeChatModel chatModel = new FakeChatModel();
         ChatGenerationService service = generationService(searchService, chatModel);
 
-        ChatAnswer answer = service.answer(7L, "一个查不到的问题");
+        ChatAnswer answer = service.answer("一个查不到的问题");
 
         assertThat(answer.answered()).isFalse();
         assertThat(answer.answer()).isEqualTo(ChatGenerationService.NO_ANSWER_TEXT);
@@ -109,22 +109,20 @@ class ChatGenerationServiceTest {
         FakeChatModel failingModel = new FakeChatModel();
         failingModel.failure = new IllegalStateException("模拟 DeepSeek 失败");
         ChatGenerationService failingService = generationService(searchService, failingModel);
-        assertThatThrownBy(() -> failingService.answer(7L, "周末去哪喝茶？"))
+        assertThatThrownBy(() -> failingService.answer("周末去哪喝茶？"))
                 .isInstanceOf(ChatGenerationException.class)
-                .hasMessageContaining("corpusId=7")
+                .hasMessageContaining("问题长度=7")
                 .hasCauseInstanceOf(IllegalStateException.class);
 
         FakeChatModel emptyModel = new FakeChatModel();
         emptyModel.response = response("   ", 10, 0, 10);
         ChatGenerationService emptyService = generationService(searchService, emptyModel);
-        assertThatThrownBy(() -> emptyService.answer(7L, "周末去哪喝茶？"))
+        assertThatThrownBy(() -> emptyService.answer("周末去哪喝茶？"))
                 .isInstanceOf(ChatGenerationException.class)
                 .hasMessageContaining("空回答");
 
         ChatGenerationService service = generationService(searchService, new FakeChatModel());
-        assertThatThrownBy(() -> service.answer(0L, "问题"))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> service.answer(7L, "  "))
+        assertThatThrownBy(() -> service.answer("  "))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -140,7 +138,7 @@ class ChatGenerationServiceTest {
                 streamResponse("人民公园喝茶 [1]。", 120, 25, 145));
         ChatGenerationService service = generationService(searchService, chatModel);
 
-        List<ChatStreamEvent> events = service.stream(7L, "周末去哪喝茶？").collectList().block();
+        List<ChatStreamEvent> events = service.stream("周末去哪喝茶？").collectList().block();
 
         assertThat(events).hasSize(3);
         assertThat(events.get(0)).isEqualTo(new ChatStreamEvent.Delta("周末去"));
@@ -168,7 +166,7 @@ class ChatGenerationServiceTest {
         FakeChatModel chatModel = new FakeChatModel();
         ChatGenerationService service = generationService(searchService, chatModel);
 
-        List<ChatStreamEvent> events = service.stream(7L, "一个查不到的问题").collectList().block();
+        List<ChatStreamEvent> events = service.stream("一个查不到的问题").collectList().block();
 
         assertThat(events).hasSize(2);
         assertThat(events.get(0)).isEqualTo(new ChatStreamEvent.Delta(ChatGenerationService.NO_ANSWER_TEXT));
@@ -189,7 +187,7 @@ class ChatGenerationServiceTest {
         chatModel.streamChunks = List.of(streamResponse("没有 usage 的回答", 0, 0, 0));
         ChatGenerationService service = generationService(searchService, chatModel);
 
-        List<ChatStreamEvent> events = service.stream(7L, "周末去哪喝茶？").collectList().block();
+        List<ChatStreamEvent> events = service.stream("周末去哪喝茶？").collectList().block();
 
         ChatAnswer answer = ((ChatStreamEvent.Done) events.get(events.size() - 1)).answer();
         assertThat(answer.answer()).isEqualTo("没有 usage 的回答");
@@ -209,7 +207,7 @@ class ChatGenerationServiceTest {
         FakeChatModel failingModel = new FakeChatModel();
         failingModel.streamFailure = new IllegalStateException("模拟流式 DeepSeek 失败");
         ChatGenerationService failingService = generationService(searchService, failingModel);
-        assertThatThrownBy(() -> failingService.stream(7L, "周末去哪喝茶？").collectList().block())
+        assertThatThrownBy(() -> failingService.stream("周末去哪喝茶？").collectList().block())
                 .isInstanceOf(ChatGenerationException.class)
                 .hasMessageContaining("流式大模型调用失败")
                 .hasCauseInstanceOf(IllegalStateException.class);
@@ -217,14 +215,12 @@ class ChatGenerationServiceTest {
         FakeChatModel emptyModel = new FakeChatModel();
         emptyModel.streamChunks = List.of(streamResponse("   ", 0, 0, 0));
         ChatGenerationService emptyService = generationService(searchService, emptyModel);
-        assertThatThrownBy(() -> emptyService.stream(7L, "周末去哪喝茶？").collectList().block())
+        assertThatThrownBy(() -> emptyService.stream("周末去哪喝茶？").collectList().block())
                 .isInstanceOf(ChatGenerationException.class)
                 .hasMessageContaining("空回答");
 
         ChatGenerationService service = generationService(searchService, new FakeChatModel());
-        assertThatThrownBy(() -> service.stream(0L, "问题"))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> service.stream(7L, "  "))
+        assertThatThrownBy(() -> service.stream("  "))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -239,7 +235,6 @@ class ChatGenerationServiceTest {
         ChatGenerationService service = generationService(searchService, chatModel);
 
         ChatAnswer answer = service.answer(
-                7L,
                 "张三",
                 "周末去哪喝茶？",
                 new GenerationParams(5, 0.35, 2, 1000, 3));

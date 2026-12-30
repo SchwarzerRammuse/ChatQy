@@ -8,7 +8,7 @@ import com.chatqy.conversation.ConversationRecord;
 public record ConversationResponse(
         long id,
         long userId,
-        long corpusId,
+        Long personaMemberId,
         String personaSender,
         String title,
         LocalDateTime createdAt,
@@ -18,7 +18,7 @@ public record ConversationResponse(
         return new ConversationResponse(
                 record.id(),
                 record.userId(),
-                record.corpusId(),
+                record.personaMemberId(),
                 record.personaSender(),
                 record.title(),
                 record.createdAt(),

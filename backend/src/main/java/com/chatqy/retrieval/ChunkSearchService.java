@@ -16,9 +16,9 @@ import com.chatqy.rerank.RerankItem;
 import com.chatqy.rerank.RerankOptions;
 
 /**
- * 检索流水线：向量粗召回 candidateTopK 条 -> rerank 精排 -> 返回 topN 条。
+ * 全库检索流水线：向量粗召回 candidateTopK 条 -> rerank 精排 -> 返回 topN 条。
  *
- * <p>粗召回仍然交给 ChunkRetrievalService，rerank 只对少量候选逐条计算问题与切片的相关性，
+ * <p>粗召回仍然交给 ChunkRetrievalService 在全库范围内完成，rerank 只对少量候选逐条计算问题与切片的相关性，
  * 不直接扫描全库。rerank 失败时直接抛 RerankException，由更上层决定降级还是报错。</p>
  */
 @Service
@@ -42,10 +42,9 @@ public class ChunkSearchService {
         this.retrievalDefaults = Objects.requireNonNull(retrievalDefaults, "retrievalDefaults 不能为空");
     }
 
-    /** 使用默认候选数与 topN 执行 召回 + rerank。 */
-    public List<RerankedChunk> search(long corpusId, String query) {
+    /** 使用默认候选数与 topN 在全库执行 召回 + rerank。 */
+    public List<RerankedChunk> search(String query) {
         RetrievalRequest coarseRequest = new RetrievalRequest(
-                corpusId,
                 query,
                 options.candidateTopK(),
                 retrievalDefaults.similarityThreshold(),
@@ -54,7 +53,7 @@ public class ChunkSearchService {
     }
 
     /**
-     * 使用指定的粗召回参数（含过滤条件和阈值），精排取前 topN 条。
+     * 使用指定的粗召回参数（含阈值与可选 speaker 过滤），精排取前 topN 条。
      */
     public List<RerankedChunk> search(RetrievalRequest coarseRequest, int topN) {
         Objects.requireNonNull(coarseRequest, "coarseRequest 不能为空");
@@ -65,7 +64,7 @@ public class ChunkSearchService {
         long startNanos = System.nanoTime();
         List<RetrievedChunk> candidates = retrievalService.search(coarseRequest);
         if (candidates.isEmpty()) {
-            log.info("粗召回无候选，跳过 rerank：corpusId={}", coarseRequest.corpusId());
+            log.info("全库粗召回无候选，跳过 rerank");
             return List.of();
         }
 
@@ -99,8 +98,8 @@ public class ChunkSearchService {
         }
 
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
-        log.info("召回 + rerank 完成：corpusId={}，粗召回 {} 条，精排返回 {} 条，耗时 {} ms",
-                coarseRequest.corpusId(), candidates.size(), results.size(), elapsedMs);
+        log.info("全库召回 + rerank 完成：粗召回 {} 条，精排返回 {} 条，耗时 {} ms",
+                candidates.size(), results.size(), elapsedMs);
         return List.copyOf(results);
     }
 }

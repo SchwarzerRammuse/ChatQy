@@ -7,7 +7,6 @@ public record EvaluationRunRow(
         long id,
         String batchId,
         long questionId,
-        long corpusId,
         Long ranBy,
         String paramsJson,
         String metricsJson,

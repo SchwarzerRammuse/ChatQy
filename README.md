@@ -11,7 +11,7 @@ ChatQy/
 ├── backend/       # Spring Boot 后端（RAG、认证、管理端、评测、数据分析）
 ├── frontend/      # Vue 3 前端（chat 端 + manage 管理后台）
 ├── source/        # 上传/导入的原始群聊 Markdown（不提交 Git）
-├── sql/           # MySQL 建表脚本（V1 -> V2 -> V3）
+├── sql/           # MySQL 建表脚本（V1 -> V2 -> V3 -> V4）
 ├── .env.example   # 配置模板
 ├── .gitignore
 └── README.md
@@ -34,13 +34,14 @@ ChatQy/
 - [x] 群聊切片器（会话切分、token 预算、相邻切片 overlap、长消息窗口切分）
 - [x] MySQL 语料入库服务（事务内写入 `corpus_file`、`corpus_message`、`chunk`，切片记录 `message_ids` 映射；已验证可导入真实样本）
 - [x] 向量化与 Qdrant 入库（Spring AI `EmbeddingModel` + `QdrantVectorStore`，分批写入并回填 `chunk.qdrant_point_id`；已验证真实 embedding、Qdrant upsert 与相似度检索）
-- [x] 向量召回服务（Spring AI `SearchRequest` + `FilterExpressionBuilder`，支持 `topK`、相似度阈值、`corpus_id` 过滤、可选 `speakers` 过滤；已验证真实 Qdrant 检索与结果映射）
+- [x] 向量召回服务（Spring AI `SearchRequest` + `FilterExpressionBuilder`，支持 `topK`、相似度阈值、默认全库检索与可选 `speakers` 过滤；已验证真实 Qdrant 检索与结果映射）
 - [x] rerank 精排流水线（`ChunkSearchService`：粗召回 30 条 -> `BAAI/bge-reranker-v2-m3` 精排 -> 取 top 5；已验证真实 Qdrant + rerank API）
 - [x] 上下文组装与 RAG 回答（`PromptContextBuilder`：去重、引用编号、上下文 token 预算；`ChatGenerationService`：Spring AI `ChatClient` 调 DeepSeek 生成带引用回答并返回 token 用量；已验证真实全链路）
 - [x] 流式输出、会话/聊天记录落库与接口
 - [x] 登录注册、会话归属隔离与 Vue 3 chat 前端
 - [x] 管理后台后端与前端：用户管理、语料上传/导出/删除、异步向量化与 HNSW 参数、运行参数 global/local 覆盖、测试评测（hit/recall/mrr）、数据分析（token 用量与会话记录）
 - [x] 全链路集成冒烟（API + 无头 Chrome UI）与三份真实群聊语料导入（共 25,697 + 13,441 + 28,341 条消息、9,952 个候选切片，向量化由管理后台按需启动）
+- [x] 统一知识库与群友映射改造：所有语料统一检索（会话不再绑定语料，评测不再绑定语料）；新增真实群友（`group_member`）与语料发言人昵称映射（`corpus_speaker_member`，按语料区分、多对一）；chat 端只能选择已映射的群友，未映射的群友仅可在「管理后台 → 群友管理」中配置；人设只影响回答口吻，不限制检索范围
 
 ### 切片策略
 
@@ -71,11 +72,13 @@ ChatQy/
 mysql -u root -p < sql/V1__init_schema.sql
 mysql -u root -p < sql/V2__qdrant_point_id_uuid.sql
 mysql -u root -p < sql/V3__evaluation.sql
+mysql -u root -p < sql/V4__unified_corpus_and_members.sql
 ```
 
 - `V1__init_schema.sql`：用户、语料、消息、切片、会话、聊天记录、运行参数等核心表；
 - `V2__qdrant_point_id_uuid.sql`：`chunk.qdrant_point_id` 从 BIGINT 改为 CHAR(36)（旧库迁移用）；
-- `V3__evaluation.sql`：测试问题、期望切片、评测运行三张表。
+- `V3__evaluation.sql`：测试问题、期望切片、评测运行三张表；
+- `V4__unified_corpus_and_members.sql`：新增 `group_member`、`corpus_speaker_member` 两张表；`conversation` 去掉 `corpus_id`、新增 `persona_member_id`（人设名称快照仍在 `persona_sender`）；`evaluation_question` / `evaluation_run` 去掉 `corpus_id`。已有语料与 Qdrant 切片无需重新向量化（`corpus_id` 仍保存在 Qdrant payload 中作为来源元数据）。
 
 ## Qdrant 与向量化
 
@@ -90,9 +93,9 @@ mysql -u root -p < sql/V3__evaluation.sql
 
 - `ChunkRetrievalService` 封装 Spring AI `VectorStore.similaritySearch(SearchRequest)`，默认参数在 `chatqy.retrieval`：`top-k: 10`、`similarity-threshold: 0.0`。
 - `SearchRequest.query` 会由 Spring AI 调用 `EmbeddingModel` 向量化；`topK` 和 `similarityThreshold` 会传给 Qdrant，阈值按余弦相似度（越高越相近）生效，因为 `QdrantVectorStore` 把 `similarityThreshold` 直接设置为 Qdrant 的 `scoreThreshold`。
-- 过滤条件用 `FilterExpressionBuilder` 构造：必须限定 `corpus_id`（`metadata` 中存为 `int`，与 Qdrant 数值过滤匹配）；可选 `speakers` 过滤，支持切片内包含指定发言人的切片。
+- 过滤条件用 `FilterExpressionBuilder` 构造：默认不传过滤条件，在整个知识库（所有语料）中召回；只有在调用方显式传入 `speakers` 时才追加 `speakers IN (...)` 过滤（`metadata` 中 `corpus_id`、`chunk_index`、`token_count` 等为 `int`，与 Qdrant 数值过滤匹配）。`corpus_id` 保留在 payload 中仅用于引用来源与语料删除，不再作为检索过滤条件。
 - 返回 `RetrievedChunk`：`pointId`、`chunkId`、`corpusId`、`chunkIndex`、正文、`tokenCount`、`speakers`、开始/结束时间、`score`（Qdrant 返回的余弦相似度）。上层后续再做 rerank、token 预算、引用和 LLM 生成。
-- 单测覆盖默认参数、显式参数、speaker 过滤表达式、空结果、异常包装和参数校验；真实 Qdrant 冒烟验证了 `corpus_id` 过滤、`speakers` 过滤、高分阈值过滤与分数/元数据映射。
+- 单测覆盖默认全库参数（无过滤表达式）、显式参数、speaker 过滤表达式、空结果、异常包装和参数校验。
 
 ## rerank 与检索流水线
 
@@ -117,7 +120,7 @@ mysql -u root -p < sql/V3__evaluation.sql
 
 ## 流式输出与会话/聊天记录落库
 
-- `ChatGenerationService.stream(corpusId, question)` 返回 `Flux<ChatStreamEvent>`：
+- `ChatGenerationService.stream(question)` / `stream(personaSender, question, params)` 返回 `Flux<ChatStreamEvent>`（同时提供同步 `answer(...)` 重载）：
   - 先做向量召回、rerank、上下文组装（与同步回答一致）；
   - 无可用上下文时直接推送 `Delta(NO_ANSWER_TEXT)` + `Done(answered=false, usage=0)`，不调用大模型；
   - 有上下文时用 Spring AI `ChatClient.stream().chatResponse()` 接 DeepSeek 流式响应，逐段推送 `Delta`，完整文本、引用、模型名和 token 用量在最后的 `Done` 中返回；
@@ -128,7 +131,7 @@ mysql -u root -p < sql/V3__evaluation.sql
   - `setTitleIfBlank` 在首轮提问时把问题（截断到 128 字）写成会话标题；`touchConversation` 更新 `updated_at`；
   - `listMessages` 按 id 顺序读取聊天记录，并把 `citations` JSON 反序列化为 `Citation` 列表。
 - `ConversationChatService`：
-  - `createConversation(userId, corpusId, personaSender, title)` 创建会话；
+  - `createConversation(userId, personaMemberId?, title?)` 创建会话：`personaMemberId` 为空表示通用问答；非空时必须存在且已在 `corpus_speaker_member` 中至少配置一条映射，校验通过后把群友名称写入 `persona_sender` 作为快照；
   - `ask(conversationId, question)` 同步问答并落库，返回 `ChatExchange(conversationId, userMessageId, assistantMessageId, ChatAnswer)`；
   - `stream(conversationId, question)` 返回 `Flux<ConversationStreamEvent>`：`Delta` 转发文本增量，`Done(ChatExchange)` 在回答完成后写入 assistant 消息并返回消息 id；
   - LLM 调用不放在数据库事务里，避免长事务占用连接；如果流式调用失败，不写入 assistant 消息，已落库的 user 消息保留；
@@ -145,14 +148,14 @@ mysql -u root -p < sql/V3__evaluation.sql
 | `POST` | `/api/auth/login` | 登录，返回 `{token, expiresInSeconds, user}` |
 | `GET` | `/api/auth/me` | 当前登录用户 |
 | `PUT` | `/api/auth/password` | 修改密码 `{oldPassword, newPassword}` |
-| `POST` | `/api/conversations` | 创建会话，请求体 `{corpusId, personaSender?, title?}`，返回 201 |
+| `POST` | `/api/conversations` | 创建会话，请求体 `{personaMemberId?, title?}`（不传或 null 表示通用问答；人设不能是未映射群友），返回 201 |
 | `GET` | `/api/conversations` | 查询当前用户的会话列表，按 `updated_at` 倒序 |
 | `GET/PATCH/DELETE` | `/api/conversations/{id}` | 查询详情 / 重命名 `{title}` / 删除会话（204） |
 | `GET` | `/api/conversations/{id}/messages` | 查询会话的全部聊天记录（含引用与 token 用量） |
 | `POST` | `/api/conversations/{id}/messages` | 同步问答并落库，请求体 `{question}` |
 | `POST` | `/api/conversations/{id}/messages/stream` | SSE 流式问答并落库，请求体 `{question}`，响应 `text/event-stream;charset=UTF-8` |
-| `GET` | `/api/corpora` | 已就绪语料目录（新建会话用） |
-| `GET` | `/api/corpora/{id}/speakers` | 语料内的群友列表与消息数（选择虚拟群友用） |
+| `GET` | `/api/members` | chat 端可选虚拟群友目录（仅返回已映射至少一个语料发言人的群友，含 `speakerCount`） |
+| `GET` | `/api/corpora`、`/api/corpora/{id}/speakers` | 旧版语料/发言人目录接口（保留兼容；chat 端不再使用） |
 
 登录与初始化：
 
@@ -166,15 +169,17 @@ mysql -u root -p < sql/V3__evaluation.sql
 - config 默认值来自 `application.yml`，`runtime_config` 表可存 `global` 与 `conversation` 两级覆盖，读取优先级为 `conversation > global > yml 默认值`，修改后新请求立即生效（`RuntimeConfigService`）。
 - 可配置 key：`rerank.candidate_top_k`、`retrieval.similarity_threshold`、`rerank.top_n`、`context.max_tokens`、`context.max_chunks`、`quota.user_max_tokens`、`quota.conversation_max_tokens`（后两个为 0 表示不限制）。
 - 问答前按有效参数检查 token 配额，超限返回 `429 TOKEN_QUOTA_EXCEEDED` 且不写入用户消息。
-- 会话可绑定 `persona_sender`，生成时在系统提示中追加“模拟该群友第一人称口吻、仍只依据聊天记录、不得编造”。
+- 会话可绑定 `persona_member_id`（真实群友）与 `persona_sender`（创建时名称快照），生成时在系统提示中追加“模拟该群友第一人称口吻、仍只依据聊天记录、不得编造”；人设只影响回答口吻，不改变全库检索范围。
+- 群友与映射：`group_member` 存真实群友（名称唯一），`corpus_speaker_member` 以 `(corpus_id, speaker)` 为主键、映射到 `member_id`（按语料区分，避免不同群同名昵称混淆；一个群友可映射多个语料中的多个昵称，一个昵称只对应一个群友）。未映射的发言人昵称不能选为人设；chat 端只展示已至少有一条映射的群友。
 
 管理端接口（均需 admin）：
 
 - 用户：`GET/POST /api/manage/users`、`PUT/DELETE /api/manage/users/{id}`（可改角色、启用状态、重置密码；不能删除/降级/禁用当前登录管理员，至少保留一个启用管理员）。
-- 语料：`GET/POST /api/manage/corpora`（POST 为 multipart `file` 上传 Markdown，保存到 `chatqy.storage.source-dir` 默认 `../source` 并导入切片）、`GET /api/manage/corpora/{id}/export`（下载原文件）、`DELETE /api/manage/corpora/{id}`（先删 Qdrant 向量点，再删 MySQL 数据与源文件）。
+- 群友与发言人映射：`GET /api/manage/members`、`POST /api/manage/members`、`PUT/DELETE /api/manage/members/{id}`、`GET /api/manage/members/speakers?corpusId=`、`PUT /api/manage/members/mappings`（`{corpusId, speaker, memberId}`，存在则覆盖）、`DELETE /api/manage/members/mappings?corpusId=&speaker=`。
+- 语料：`GET/POST /api/manage/corpora`（POST 为 multipart `file` 上传 Markdown，保存到 `chatqy.storage.source-dir` 默认 `../source` 并导入切片）、`GET /api/manage/corpora/{id}/export`（下载原文件）、`DELETE /api/manage/corpora/{id}`（先删 Qdrant 向量点，再删 MySQL 数据与源文件；语料删除会级联删除其消息、切片与发言人映射，但不会删除已有会话）。
 - 向量：`GET .../vector/corpora/{id}/chunks`（分页/状态/关键词过滤）、`GET .../chunk-stats`、`POST .../index?retryFailed=false|true`（后台单线程异步向量化）、`GET .../index/status`、`GET/PUT /api/manage/vector/settings`（HNSW 的 m / ef_construct / ef_search；m、ef_construct 同步更新 Qdrant 集合配置，ef_search 目前仅持久化，受 Spring AI QdrantVectorStore 未暴露查询级参数限制）。
 - 参数：`GET /api/manage/configs`、`PUT /api/manage/configs/global`、`PUT/DELETE /api/manage/configs/conversations/{id}`（body 为 `{values: {key: "value"}}`）。
-- 评测：`GET/POST/PUT/DELETE /api/manage/evaluation/questions...`、`POST /api/manage/evaluation/questions/{id}/run`、`POST /api/manage/evaluation/run`、`GET /api/manage/evaluation/latest`；按 `candidateTopK` 向量粗召回 + rerank 精排计算 hit@k / recall@k / mrr@k（k = 1, 3, 5），并保存参数与检索排名快照。
+- 评测：`GET/POST/PUT/DELETE /api/manage/evaluation/questions...`（问题与期望切片不再绑定语料）、`POST /api/manage/evaluation/questions/{id}/run`、`POST /api/manage/evaluation/run`（body 可为 `{}` 或 `{questionIds: [...]}`）、`GET /api/manage/evaluation/latest`；在全部语料范围内按 `candidateTopK` 向量粗召回 + rerank 精排计算 hit@k / recall@k / mrr@k（k = 1, 3, 5），并保存参数与检索排名快照。
 - 分析：`GET /api/manage/analytics/overview`、`tokens/by-day|by-user|by-model`、`conversations`、`conversations/{id}/messages`。
 - 统一错误体为 `{"code":"...","message":"..."}`，包括 `400 VALIDATION_ERROR/BAD_REQUEST/CORPUS_IMPORT_ERROR`、`401/403`、`404`、`413`、`429 TOKEN_QUOTA_EXCEEDED`、`502 QDRANT_ADMIN_ERROR/UPSTREAM_ERROR`、`500 INTERNAL_ERROR`。
 
@@ -196,17 +201,18 @@ SSE 事件格式：
 
 - 技术栈：Vue 3 + Vite，无额外 UI 组件库；本地开发通过 Vite 代理把 `/api` 转发到 `http://127.0.0.1:8080`，不需要额外配置 CORS。
 - 登录与权限：未登录显示登录/注册页（`AuthView.vue`）；token 存 `localStorage`，刷新页面用 `/api/auth/me` 恢复登录态；401 时自动退出并提示重新登录。普通用户看不到管理后台入口，管理员在侧栏可见“管理后台”。
-- chat 端页面：左侧会话栏（账号信息、退出、新建会话、会话列表、刷新）+ 右侧聊天区（标题、语料名、虚拟群友人设标签、重命名/删除、流式回答、引用展开）。新建会话从后端拉取可用语料与群友列表，不再手填 userId/corpusId。
+- chat 端页面：左侧会话栏（账号信息、退出、新建会话、会话列表、刷新）+ 右侧聊天区（标题、“全库知识库”标签、虚拟群友人设标签、重命名/删除、流式回答、引用展开）。所有语料统一检索，新建会话只需选择已映射的虚拟群友（或通用问答），不再选择语料；没有已映射群友时提示管理员到「群友管理」配置。
 - 聊天交互：流式回答（`fetch` + `ReadableStream` 解析 `delta` / `done` / `error`）、停止生成、首轮提问自动生成标题、回答内 `[1]` 引用和引用 chip 展开原文/发言人/时间/向量分/rerank 分。
 - 管理后台（`src/components/manage/`）：
   - `ManageAnalytics.vue`：概览统计、最近评测指标、token 按天/用户/模型、全部用户会话及消息查看；
   - `ManageCorpora.vue`：上传 Markdown 并导入、语料列表与向量化进度、导出原文件、删除语料；
+  - `ManageMembers.vue`：真实群友新建/改名/删除；按语料查看全部原始发言人昵称、消息数与映射状态，下拉选择映射到哪个群友或解除映射（未映射的昵称不能作为 chat 人设）；
   - `ManageVectors.vue`：选语料看切片统计、启动/重试异步向量化并轮询状态、切片列表分页/状态/关键词过滤、HNSW 参数编辑；
   - `ManageConfigs.vue`：global 参数表单、会话级 local 覆盖编辑与删除；
-  - `ManageEvaluation.vue`：新建/编辑/删除测试问题，从切片预览点选期望切片 ID，单题运行、按语料批量运行，展示最近汇总与逐题指标/检索快照；
+  - `ManageEvaluation.vue`：新建/编辑/删除测试问题，可切换语料预览切片并点选期望切片 ID（全库有效），单题运行、全库批量运行，展示最近汇总与逐题指标/检索快照；
   - `ManageUsers.vue`：新建用户、改角色、启用/禁用、重置密码、删除用户。
 - 文件说明：`src/App.vue` 管理登录态与会话/消息状态，`src/api/chat.js` 封装 REST、鉴权头与 SSE 解析，`src/components/` 包含 `AuthView`、`Sidebar`、`ChatPanel`、`MessageBubble`、`NewConversationModal`，`src/components/manage/` 为管理后台组件，`src/styles.css` 为整体样式。
-- 已验证：`npm run build` 通过；无头 Chrome 完整交互冒烟（注册 -> 新建带人设会话 -> 流式问答与引用 -> 重命名 -> 删除 -> 退出 -> 管理员登录 -> 管理后台六个 tab -> 返回聊天），控制台无错误。
+- 已验证：`npm run build` 通过；无头 Chrome 完整交互冒烟（管理员登录 -> 群友管理创建群友并映射发言人 -> 返回聊天新建统一知识库会话显示人设标签），控制台无错误。
 - 启动方式：先启动后端（见下），再执行：
 
 ```powershell
@@ -227,8 +233,8 @@ $env:JAVA_HOME = 'C:\Users\laiju\tools\jdk25\jdk-25.0.2'
 
 启动顺序：MySQL 5.7 → Qdrant（gRPC 6334 / HTTP 6333）→ 后端（8080）→ 前端（5173）。
 
-- 当前本地库已导入 `source/` 下三份真实语料（切片状态均为 `pending`，可在「管理后台 → 向量管理」选择语料启动异步向量化），未提交 Git。
+- 当前本地库已导入 `source/` 下三份真实语料（可在「管理后台 → 向量管理」查看进度并继续启动异步向量化），未提交 Git。
 - 管理后台上下文：
-  - 结构：用户管理（admin/normal 写死权限）、语料管理、向量管理、参数管理、测试评测、数据分析。
+  - 结构：用户管理（admin/normal 写死权限）、语料管理、群友管理、向量管理、参数管理、测试评测、数据分析。
   - 环境变量/配置项见 `.env.example` 与 `application.yml`（`CHATQY_TOKEN_SECRET`、`CHATQY_ADMIN_USERNAME`、`CHATQY_ADMIN_PASSWORD`、`CHATQY_SOURCE_DIR`、`QDRANT_HTTP_PORT`）。
-- 后端测试：`mvn.cmd test` 共 100 个单元测试全部通过（覆盖解析切片、向量索引/召回、rerank、上下文与生成、流式会话、认证与 token、管理端权限、运行参数、评测指标等）。
+- 后端测试：`mvn.cmd test` 共 104 个单元测试全部通过（覆盖解析切片、向量索引/召回、rerank、上下文与生成、流式会话、认证与 token、管理端权限、运行参数、群友映射、评测指标等）。

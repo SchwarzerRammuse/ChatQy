@@ -14,12 +14,11 @@ import {
 } from '../../api/chat.js'
 
 const corpora = ref([])
-const filterCorpusId = ref('')
+const previewCorpusId = ref('')
 const questions = ref([])
 const latest = ref(null)
 const chunkPreview = ref([])
 const form = reactive({
-  corpusId: '',
   question: '',
   expectedText: '',
 })
@@ -46,8 +45,8 @@ async function loadCorpora() {
   try {
     const list = await manageListCorpora()
     corpora.value = Array.isArray(list) ? list : []
-    if (!form.corpusId && corpora.value.length) {
-      form.corpusId = String(corpora.value[0].id)
+    if (!previewCorpusId.value && corpora.value.length) {
+      previewCorpusId.value = String(corpora.value[0].id)
     }
   } catch (err) {
     error.value = messageOf(err)
@@ -58,8 +57,7 @@ async function loadQuestions() {
   loading.value = true
   error.value = ''
   try {
-    const corpusId = filterCorpusId.value ? Number(filterCorpusId.value) : undefined
-    const list = await manageListQuestions(corpusId)
+    const list = await manageListQuestions()
     questions.value = Array.isArray(list) ? list : []
   } catch (err) {
     error.value = messageOf(err)
@@ -77,7 +75,7 @@ async function loadLatest() {
 }
 
 async function loadChunkPreview() {
-  const corpusId = Number(form.corpusId)
+  const corpusId = Number(previewCorpusId.value)
   chunkPreview.value = []
   if (!corpusId) return
   try {
@@ -107,30 +105,20 @@ function resetForm() {
   editingId.value = null
   form.question = ''
   form.expectedText = ''
-  if (corpora.value.length && !form.corpusId) {
-    form.corpusId = String(corpora.value[0].id)
-  }
 }
 
 function editQuestion(item) {
   editingId.value = item.id
-  form.corpusId = String(item.corpusId)
   form.question = item.question
   form.expectedText = (item.expectedChunkIds || []).join(', ')
   window.scrollTo({ top: 0, behavior: 'smooth' })
-  loadChunkPreview()
 }
 
 async function saveQuestion() {
   error.value = ''
   message.value = ''
-  const corpusId = Number(form.corpusId)
   const question = form.question.trim()
   const expectedChunkIds = parseIds(form.expectedText)
-  if (!corpusId) {
-    error.value = '请选择语料'
-    return
-  }
   if (!question) {
     error.value = '请输入测试问题'
     return
@@ -145,7 +133,7 @@ async function saveQuestion() {
       await manageUpdateQuestion(editingId.value, { question, expectedChunkIds })
       message.value = `已更新测试问题 #${editingId.value}`
     } else {
-      const created = await manageCreateQuestion({ corpusId, question, expectedChunkIds })
+      const created = await manageCreateQuestion({ question, expectedChunkIds })
       message.value = `已创建测试问题 #${created.id}`
     }
     resetForm()
@@ -182,7 +170,7 @@ async function runOne(item) {
       aggregates: [],
       results: [result],
     }
-    message.value = `问题 #${item.id} 评测完成`
+    message.value = `问题 #${item.id} 全库评测完成`
     await loadLatest()
   } catch (err) {
     error.value = messageOf(err)
@@ -192,18 +180,14 @@ async function runOne(item) {
 }
 
 async function runAll() {
-  const corpusId = filterCorpusId.value ? Number(filterCorpusId.value) : undefined
-  const tip = corpusId
-    ? `确认对语料 #${corpusId} 下全部测试问题执行「向量召回 + rerank」批量评测吗？`
-    : '确认对全部语料的测试问题执行「向量召回 + rerank」批量评测吗？'
-  if (!window.confirm(tip)) return
+  if (!window.confirm('确认对全部测试问题执行全库「向量召回 + rerank」批量评测吗？')) return
   running.value = true
   error.value = ''
   message.value = ''
   try {
-    const result = await manageRunEvaluation(corpusId ? { corpusId } : {})
+    const result = await manageRunEvaluation({})
     batchResult.value = result
-    message.value = `批量评测完成，共 ${result.questionCount} 题`
+    message.value = `全库批量评测完成，共 ${result.questionCount} 题`
     await loadLatest()
   } catch (err) {
     error.value = messageOf(err)
@@ -212,20 +196,13 @@ async function runAll() {
   }
 }
 
-watch(filterCorpusId, () => {
-  loadQuestions()
+watch(previewCorpusId, () => {
+  loadChunkPreview()
 })
-
-watch(
-  () => form.corpusId,
-  () => {
-    if (!editingId.value) loadChunkPreview()
-  },
-)
 
 onMounted(async () => {
   await loadCorpora()
-  if (form.corpusId) await loadChunkPreview()
+  await loadChunkPreview()
   await Promise.all([loadQuestions(), loadLatest()])
 })
 </script>
@@ -235,7 +212,10 @@ onMounted(async () => {
     <div class="panel-head">
       <div>
         <h2>测试评测</h2>
-        <p>人工为问题标记期望命中的切片，运行「向量召回 candidateTopK + rerank topN」，计算 hit / recall / mrr（k = 1, 3, 5）。</p>
+        <p>
+          人工为问题标记期望命中的切片，在全部语料范围内运行「向量召回 candidateTopK + rerank topN」，
+          计算 hit / recall / mrr（k = 1, 3, 5）。评测不再绑定单一语料。
+        </p>
       </div>
       <button type="button" class="secondary-button" :disabled="loading" @click="refreshAll">刷新</button>
     </div>
@@ -267,21 +247,13 @@ onMounted(async () => {
       <h3>{{ editingId ? `编辑测试问题 #${editingId}` : '新建测试问题' }}</h3>
       <div class="form-grid">
         <label class="form-field">
-          <span>语料 <em>*</em></span>
-          <select v-model="form.corpusId" class="text-input" :disabled="Boolean(editingId)">
-            <option v-for="corpus in corpora" :key="corpus.id" :value="String(corpus.id)">
-              #{{ corpus.id }} {{ corpus.name }}
-            </option>
-          </select>
-        </label>
-        <label class="form-field">
-          <span>期望命中的切片 ID（逗号或空格分隔） <em>*</em></span>
+          <span>期望命中的切片 ID（逗号或空格分隔，可来自任意语料） <em>*</em></span>
           <input v-model="form.expectedText" class="text-input" placeholder="例如 12, 35" />
-          <small>期望切片必须属于所选语料；可在下方切片预览中点击「设为期望」快速加入。</small>
+          <small>期望切片只需在全库中存在；可在下方切片预览中切换语料并点击「设为期望」快速加入。</small>
         </label>
         <label class="form-field form-field-full">
           <span>测试问题 <em>*</em></span>
-          <textarea v-model="form.question" class="text-input text-area" rows="2" maxlength="2000" placeholder="输入一个希望从该语料中检索到答案的问题"></textarea>
+          <textarea v-model="form.question" class="text-input text-area" rows="2" maxlength="2000" placeholder="输入一个希望在全部语料中检索到答案的问题"></textarea>
         </label>
       </div>
       <div class="inline-form">
@@ -293,7 +265,16 @@ onMounted(async () => {
     </div>
 
     <div class="panel-block">
-      <h3>本语料前 50 个切片预览（辅助选择期望 ID）</h3>
+      <div class="panel-block-head">
+        <h3>切片预览（辅助选择期望 ID，仅用于预览，不影响评测范围）</h3>
+        <div class="inline-form small-controls">
+          <select v-model="previewCorpusId" class="text-input small-input">
+            <option v-for="corpus in corpora" :key="corpus.id" :value="String(corpus.id)">
+              #{{ corpus.id }} {{ corpus.name }}
+            </option>
+          </select>
+        </div>
+      </div>
       <div class="table-scroll short-scroll">
         <table class="data-table">
           <thead><tr><th>切片 ID</th><th>序号</th><th>正文</th><th></th></tr></thead>
@@ -312,26 +293,19 @@ onMounted(async () => {
 
     <div class="panel-block">
       <div class="panel-block-head">
-        <h3>测试问题列表</h3>
+        <h3>测试问题列表（{{ questions.length }}）</h3>
         <div class="inline-form small-controls">
-          <select v-model="filterCorpusId" class="text-input small-input">
-            <option value="">全部语料</option>
-            <option v-for="corpus in corpora" :key="corpus.id" :value="String(corpus.id)">
-              #{{ corpus.id }} {{ corpus.name }}
-            </option>
-          </select>
-          <button type="button" class="primary-button" :disabled="running || loading" @click="runAll">
-            {{ running ? '评测运行中…' : '批量评测当前筛选' }}
+          <button type="button" class="primary-button" :disabled="running || loading || !questions.length" @click="runAll">
+            {{ running ? '评测运行中…' : '全库批量评测全部问题' }}
           </button>
         </div>
       </div>
       <div class="table-scroll">
         <table class="data-table">
-          <thead><tr><th>ID</th><th>语料</th><th>问题</th><th>期望切片</th><th>操作</th></tr></thead>
+          <thead><tr><th>ID</th><th>问题</th><th>期望切片</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="item in questions" :key="item.id">
               <td>{{ item.id }}</td>
-              <td>#{{ item.corpusId }}</td>
               <td class="text-cell">{{ item.question }}</td>
               <td>{{ item.expectedChunkIds.join(', ') }}</td>
               <td class="action-cell">
@@ -340,7 +314,7 @@ onMounted(async () => {
                 <button type="button" class="small-button danger-button" :disabled="running" @click="removeQuestion(item)">删除</button>
               </td>
             </tr>
-            <tr v-if="!questions.length"><td colspan="5" class="empty-cell">{{ loading ? '加载中…' : '还没有测试问题' }}</td></tr>
+            <tr v-if="!questions.length"><td colspan="4" class="empty-cell">{{ loading ? '加载中…' : '还没有测试问题' }}</td></tr>
           </tbody>
         </table>
       </div>

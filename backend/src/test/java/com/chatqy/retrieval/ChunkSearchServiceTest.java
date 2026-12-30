@@ -26,7 +26,7 @@ class ChunkSearchServiceTest {
     private static final ZoneId CHAT_ZONE = ZoneId.of("Asia/Shanghai");
 
     @Test
-    void shouldRecallCoarseCandidatesThenRerankAndTruncateToTopN() {
+    void shouldRecallCoarseCandidatesAcrossWholeLibraryThenRerankAndTruncateToTopN() {
         FakeVectorStore vectorStore = new FakeVectorStore();
         vectorStore.documents = List.of(
                 document("id-a", 101, "切片A"),
@@ -44,11 +44,12 @@ class ChunkSearchServiceTest {
                 new RerankOptions(30, 2),
                 new RetrievalOptions(10, 0.0));
 
-        List<RerankedChunk> results = service.search(7L, "周末去哪喝茶");
+        List<RerankedChunk> results = service.search("周末去哪喝茶");
 
         assertThat(vectorStore.lastRequest.getQuery()).isEqualTo("周末去哪喝茶");
         assertThat(vectorStore.lastRequest.getTopK()).isEqualTo(30);
         assertThat(vectorStore.lastRequest.getSimilarityThreshold()).isEqualTo(0.0);
+        assertThat(vectorStore.lastRequest.getFilterExpression()).isNull();
         assertThat(rerankClient.lastQuery).isEqualTo("周末去哪喝茶");
         assertThat(rerankClient.lastDocuments).containsExactly("切片A", "切片B", "切片C");
         assertThat(rerankClient.lastTopN).isEqualTo(2);
@@ -65,7 +66,7 @@ class ChunkSearchServiceTest {
     }
 
     @Test
-    void shouldPassExplicitRetrievalFiltersAndTopNToPipeline() {
+    void shouldPassExplicitRetrievalOptionsAndTopNToPipeline() {
         FakeVectorStore vectorStore = new FakeVectorStore();
         vectorStore.documents = List.of(document("id-a", 101, "张三的发言"));
         ChunkRetrievalService retriever = new ChunkRetrievalService(
@@ -77,14 +78,14 @@ class ChunkSearchServiceTest {
                 new RerankOptions(30, 5),
                 new RetrievalOptions(10, 0.0));
         RetrievalRequest coarseRequest = new RetrievalRequest(
-                7L, "上次谁说的", 20, 0.3, List.of("张三"));
+                "上次谁说的", 20, 0.3, List.of("张三"));
 
         List<RerankedChunk> results = service.search(coarseRequest, 1);
 
         assertThat(vectorStore.lastRequest.getTopK()).isEqualTo(20);
         assertThat(vectorStore.lastRequest.getSimilarityThreshold()).isEqualTo(0.3);
         Filter.Expression filter = vectorStore.lastRequest.getFilterExpression();
-        assertThat(filter.type()).isEqualTo(Filter.ExpressionType.AND);
+        assertThat(filter.type()).isEqualTo(Filter.ExpressionType.IN);
         assertThat(rerankClient.lastTopN).isEqualTo(1);
         assertThat(results).hasSize(1);
         assertThat(results.get(0).chunk().speakers()).containsExactly("张三");
@@ -103,7 +104,7 @@ class ChunkSearchServiceTest {
                 new RerankOptions(30, 5),
                 new RetrievalOptions(10, 0.0));
 
-        assertThat(service.search(7L, "没有命中")).isEmpty();
+        assertThat(service.search("没有命中")).isEmpty();
         assertThat(rerankClient.calls).isZero();
     }
 
@@ -121,7 +122,7 @@ class ChunkSearchServiceTest {
                 new RerankOptions(30, 5),
                 new RetrievalOptions(10, 0.0));
 
-        assertThatThrownBy(() -> service.search(7L, "问题"))
+        assertThatThrownBy(() -> service.search("问题"))
                 .isInstanceOf(RerankException.class)
                 .hasMessageContaining("模拟 rerank 失败");
     }
@@ -143,7 +144,7 @@ class ChunkSearchServiceTest {
                 new RerankOptions(30, 5),
                 new RetrievalOptions(10, 0.0));
         assertThatThrownBy(() -> service.search(
-                new RetrievalRequest(7L, "问题", 20, 0.0, List.of()), 0))
+                new RetrievalRequest("问题", 20, 0.0, List.of()), 0))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

@@ -11,6 +11,8 @@ import org.springframework.stereotype.Service;
 import com.chatqy.generation.AnswerGenerator;
 import com.chatqy.generation.ChatAnswer;
 import com.chatqy.generation.ChatStreamEvent;
+import com.chatqy.member.GroupMember;
+import com.chatqy.member.MemberLookup;
 import com.chatqy.runtime.EffectiveParams;
 import com.chatqy.runtime.RuntimeParamProvider;
 
@@ -34,33 +36,40 @@ public class ConversationChatService {
     private final ConversationRepository repository;
     private final AnswerGenerator answerGenerator;
     private final RuntimeParamProvider runtimeParams;
+    private final MemberLookup memberLookup;
 
     @Autowired
     public ConversationChatService(
             ConversationRepository repository,
             AnswerGenerator answerGenerator,
-            RuntimeParamProvider runtimeParams) {
+            RuntimeParamProvider runtimeParams,
+            MemberLookup memberLookup) {
         this.repository = Objects.requireNonNull(repository, "repository 不能为空");
         this.answerGenerator = Objects.requireNonNull(answerGenerator, "answerGenerator 不能为空");
         this.runtimeParams = Objects.requireNonNull(runtimeParams, "runtimeParams 不能为空");
+        this.memberLookup = Objects.requireNonNull(memberLookup, "memberLookup 不能为空");
     }
 
-    /** 兼容旧测试/调用方：不读取 runtime_config，使用默认参数。 */
-    public ConversationChatService(ConversationRepository repository, AnswerGenerator answerGenerator) {
-        this(repository, answerGenerator, conversationId -> EffectiveParams.defaults());
-    }
-
-    public long createConversation(long userId, long corpusId, String personaSender, String title) {
+    public long createConversation(long userId, Long personaMemberId, String title) {
         if (userId <= 0) {
             throw new IllegalArgumentException("userId 必须大于 0");
         }
-        if (corpusId <= 0) {
-            throw new IllegalArgumentException("corpusId 必须大于 0");
+        if (personaMemberId != null && personaMemberId <= 0) {
+            throw new IllegalArgumentException("personaMemberId 必须大于 0");
+        }
+        Long storedMemberId = null;
+        String personaSender = null;
+        if (personaMemberId != null) {
+            GroupMember member = memberLookup.findSelectableMember(personaMemberId)
+                    .orElseThrow(() -> new IllegalArgumentException(
+                            "群友不存在或尚未映射任何语料发言人: " + personaMemberId));
+            storedMemberId = member.id();
+            personaSender = truncate(member.name(), MAX_PERSONA_LENGTH);
         }
         return repository.createConversation(
                 userId,
-                corpusId,
-                blankToNull(truncate(personaSender, MAX_PERSONA_LENGTH)),
+                storedMemberId,
+                personaSender,
                 blankToNull(truncate(title, MAX_TITLE_LENGTH)));
     }
 
@@ -142,7 +151,6 @@ public class ConversationChatService {
         long userMessageId = persistUserMessage(conversation, trimmedQuestion);
 
         ChatAnswer answer = answerGenerator.answer(
-                conversation.corpusId(),
                 conversation.personaSender(),
                 trimmedQuestion,
                 params.toGenerationParams());
@@ -160,7 +168,6 @@ public class ConversationChatService {
 
         return answerGenerator
                 .stream(
-                        conversation.corpusId(),
                         conversation.personaSender(),
                         trimmedQuestion,
                         params.toGenerationParams())

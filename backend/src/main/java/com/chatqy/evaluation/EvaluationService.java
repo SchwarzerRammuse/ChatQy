@@ -21,7 +21,7 @@ import com.chatqy.runtime.RuntimeConfigService;
 
 import tools.jackson.databind.json.JsonMapper;
 
-/** 测试集评测：维护问题与期望切片，执行检索/rerank 并计算 hit/recall/mrr。 */
+/** 测试集评测：维护问题与期望切片，在全部语料范围内执行检索/rerank 并计算 hit/recall/mrr。 */
 @Service
 public class EvaluationService {
 
@@ -44,11 +44,8 @@ public class EvaluationService {
         this.chunkSearchService = Objects.requireNonNull(chunkSearchService, "chunkSearchService 不能为空");
     }
 
-    public List<EvaluationQuestionDetail> listQuestions(Long corpusId) {
-        if (corpusId != null && corpusId <= 0) {
-            throw new IllegalArgumentException("corpusId 必须大于 0");
-        }
-        return repository.listQuestions(corpusId);
+    public List<EvaluationQuestionDetail> listQuestions() {
+        return repository.listQuestions();
     }
 
     public EvaluationQuestionDetail getQuestion(long questionId) {
@@ -57,19 +54,18 @@ public class EvaluationService {
     }
 
     public EvaluationQuestionDetail createQuestion(
-            long corpusId, String question, List<Long> expectedChunkIds, long createdBy) {
-        validateCorpusExists(corpusId);
+            String question, List<Long> expectedChunkIds, long createdBy) {
         String normalizedQuestion = validateQuestion(question);
-        List<Long> expected = validateExpectedChunks(corpusId, expectedChunkIds);
-        long id = repository.createQuestion(corpusId, normalizedQuestion, expected, createdBy);
+        List<Long> expected = validateExpectedChunks(expectedChunkIds);
+        long id = repository.createQuestion(normalizedQuestion, expected, createdBy);
         return getQuestion(id);
     }
 
     public EvaluationQuestionDetail updateQuestion(
             long questionId, String question, List<Long> expectedChunkIds) {
-        EvaluationQuestionDetail existing = getQuestion(questionId);
+        getQuestion(questionId);
         String normalizedQuestion = validateQuestion(question);
-        List<Long> expected = validateExpectedChunks(existing.corpusId(), expectedChunkIds);
+        List<Long> expected = validateExpectedChunks(expectedChunkIds);
         repository.updateQuestion(questionId, normalizedQuestion, expected);
         return getQuestion(questionId);
     }
@@ -79,7 +75,7 @@ public class EvaluationService {
         repository.deleteQuestion(questionId);
     }
 
-    public EvaluationBatchResult runQuestions(List<Long> questionIds, Long corpusId, long ranBy) {
+    public EvaluationBatchResult runQuestions(List<Long> questionIds, long ranBy) {
         if (ranBy <= 0) {
             throw new IllegalArgumentException("ranBy 必须大于 0");
         }
@@ -90,14 +86,10 @@ public class EvaluationService {
                 if (id == null) {
                     continue;
                 }
-                EvaluationQuestionDetail detail = getQuestion(id);
-                if (corpusId != null && detail.corpusId() != corpusId) {
-                    throw new IllegalArgumentException("问题 " + id + " 不属于语料 " + corpusId);
-                }
-                questions.add(detail);
+                questions.add(getQuestion(id));
             }
         } else {
-            questions = new ArrayList<>(listQuestions(corpusId));
+            questions = new ArrayList<>(listQuestions());
             questions.sort((a, b) -> Long.compare(a.id(), b.id()));
         }
         if (questions.isEmpty()) {
@@ -121,7 +113,6 @@ public class EvaluationService {
         List<PendingRun> pendingRuns = new ArrayList<>(questions.size());
         for (EvaluationQuestionDetail question : questions) {
             RetrievalRequest request = new RetrievalRequest(
-                    question.corpusId(),
                     question.question(),
                     params.candidateTopK(),
                     params.similarityThreshold(),
@@ -155,7 +146,6 @@ public class EvaluationService {
             long runId = repository.insertRun(
                     batchId,
                     pending.question().id(),
-                    pending.question().corpusId(),
                     ranBy,
                     paramsJson,
                     metricsJson,
@@ -163,7 +153,6 @@ public class EvaluationService {
             results.add(new QuestionResult(
                     runId,
                     pending.question().id(),
-                    pending.question().corpusId(),
                     pending.question().question(),
                     pending.question().expectedChunkIds(),
                     pending.metrics(),
@@ -179,7 +168,7 @@ public class EvaluationService {
     }
 
     public QuestionResult runSingle(long questionId, long ranBy) {
-        EvaluationBatchResult batch = runQuestions(List.of(questionId), null, ranBy);
+        EvaluationBatchResult batch = runQuestions(List.of(questionId), ranBy);
         return batch.results().get(0);
     }
 
@@ -255,13 +244,7 @@ public class EvaluationService {
         return aggregates;
     }
 
-    private void validateCorpusExists(long corpusId) {
-        if (corpusId <= 0 || !manageRepository.corpusExists(corpusId)) {
-            throw new ManageResourceNotFoundException("语料不存在: " + corpusId);
-        }
-    }
-
-    private List<Long> validateExpectedChunks(long corpusId, List<Long> expectedChunkIds) {
+    private List<Long> validateExpectedChunks(List<Long> expectedChunkIds) {
         if (expectedChunkIds == null || expectedChunkIds.isEmpty()) {
             throw new IllegalArgumentException("至少标记一个期望命中的切片");
         }
@@ -272,8 +255,8 @@ public class EvaluationService {
         if (distinct.isEmpty()) {
             throw new IllegalArgumentException("至少标记一个期望命中的切片");
         }
-        if (!manageRepository.chunksBelongToCorpus(corpusId, distinct)) {
-            throw new IllegalArgumentException("存在不属于该语料或不存在的切片 id");
+        if (!manageRepository.chunksExist(distinct)) {
+            throw new IllegalArgumentException("存在不存在的切片 id");
         }
         return distinct;
     }
